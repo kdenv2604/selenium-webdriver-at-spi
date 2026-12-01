@@ -1,0 +1,777 @@
+--- upstream/selenium-webdriver-at-spi.py
++++ selenium-webdriver-at-spi.py
+@@ -1,5 +1,7 @@
+ # SPDX-License-Identifier: AGPL-3.0-or-later
+ # SPDX-FileCopyrightText: 2021-2023 Harald Sitter <sitter@kde.org>
++# SPDX-FileCopyrightText: 2026 RU-SAR contributors
++# Изменено 08.11.2026: private attach scope, Avalonia semantics и readonly atomic Name.
+ 
+ import base64
+ import json
+@@ -16,9 +18,8 @@
+ from typing import cast
+ 
+ import gi
+-import numpy as np
+ import pyatspi
+-from flask import Flask, jsonify, request
++from flask import Flask, Response, jsonify, request
+ from lxml import etree
+ from werkzeug.exceptions import HTTPException
+ 
+@@ -26,9 +27,13 @@
+ 
+ import logging
+ logging.getLogger("werkzeug").disabled = True
+-gi.require_version('Gdk', '3.0')
+-gi.require_version('Gtk', '3.0')
+-from gi.repository import Gdk, Gio, GLib, Gtk
++from gi.repository import Gio, GLib
++
++import driver_diagnostics
++from bulk_snapshot import BulkSnapshotError, state_ids_from_words
++from snapshot_xml import build_snapshot_xml
++
++from rusar_scope import PrivateScope, ScopeError, fresh, require, validated_implicit_timeout
+ 
+ # Exposes AT-SPI as a webdriver. This is written in python because C sucks and pyatspi is a first class binding so
+ # we lose nothing but gain the reduced sucking of python.
+@@ -64,6 +69,62 @@
+ 
+ # Using flask because I know nothing about writing REST in python and it seemed the most straight-forward framework.
+ app = Flask(__name__)
++app.config['MAX_CONTENT_LENGTH'] = 65536
++private_scope = None
++source_materials = None
++
++
++def configure_private(config, token, offer):
++    global private_scope, source_materials
++    require(private_scope is None, 'session not created', 'Server scope уже установлен.')
++    source_materials = offer
++    private_scope = PrivateScope(config, token, pyatspi, Gio, GLib)
++    return private_scope.descriptor()
++
++
++@app.before_request
++def guard_private_request():
++    require(private_scope is not None, 'session not created', 'Нужен private server bootstrap.')
++    return private_scope.guard(request, sessions)
++
++
++@app.teardown_request
++def discard_request_snapshot(_error):
++    # run_private serves one WSGI request at a time, but teardown still clears
++    # the request-local snapshot on success, handler error, and auth failure.
++    if private_scope is not None:
++        private_scope.invalidate_snapshot()
++
++
++@app.errorhandler(ScopeError)
++def scope_error(error):
++    driver_diagnostics.report_error(error, error.code)
++    return jsonify({'value': {'error': error.code, 'message': str(error), 'stacktrace': ''}}), error.status
++
++
++@app.route('/source', methods=['GET'])
++def source_offer():
++    return jsonify(source_materials.listing())
++
++
++@app.route('/source/<source_id>', methods=['GET'])
++def source_download(source_id):
++    return Response(source_materials.download(source_id), mimetype='application/octet-stream')
++
++
++@app.route('/session/<session_id>/timeouts', methods=['GET', 'POST'])
++def session_timeouts(session_id):
++    current = sessions[session_id].timeouts
++    if request.method == 'POST':
++        requested = json.loads(request.data)
++        require(isinstance(requested, dict) and set(requested) <= set(current),
++                'invalid argument', 'Неверные W3C timeouts.')
++        require(all(type(value) is int and 0 <= value <= 300000 for value in requested.values()),
++                'invalid argument', 'Timeout вышел за предел.')
++        current.update(requested)
++        return jsonify({'value': None})
++    return jsonify({'value': current})
++
+ 
+ 
+ @app.errorhandler(Exception)
+@@ -77,8 +138,9 @@
+ def status():
+     body = {
+         'value': {
+-            'ready': 'true',
+-            'message': 'There is only one state. Hooray!'
++            'ready': private_scope is not None,
++            'message': 'Modified KDE AT-SPI WebDriver, AGPL-3.0-or-later. Corresponding source: /source',
++            'source': {'url': '/source', 'manifestSha256': source_materials.manifest_sha256}
+         }
+     }
+     return json.dumps(body), 200, {'content-type': 'application/json'}
+@@ -91,46 +153,31 @@
+     return
+ 
+ 
+-def _createNode2(accessible, parentElement, indexInParents=[]):
+-    if not accessible:
+-        return
+-    # A bit of aggressive filtering to not introspect chromium and firefox and the likes when using the desktop root.
+-    if accessible.toolkitName != "Qt" and accessible.toolkitName != "at-spi-registry":
+-        return
+-
+-    roleName = accessible.getRoleName()
+-    e = None
+-    if roleName:
+-        e = etree.Element(roleName.replace(" ", "_"))
+-    else:
+-        e = etree.Element("accessible")
+-
+-    e.set("name", accessible.name)
+-    e.set("role", str(int(accessible.getRole())))
+-    e.set("description", accessible.description)
+-    if accessible.accessibleId != None:
+-        e.set("accessibility-id", accessible.accessibleId)
+-    # NB: pyatspi.getPath is bugged when the QObject has no QObject parent. Instead manually keep track of indexes.
+-    # while generating the xml.
+-    # path = pyatspi.getPath(accessible)
+-    # path is a list of ints for the indexes within the parents
+-    path_strs = [str(x) for x in indexInParents]
+-    e.set("path", ' '.join(path_strs))
+-
+-    states = []
+-    for state in accessible.getState().getStates():
+-        states.append(pyatspi.stateToString(state))
+-    e.set("states", ', '.join(states))
+-
+-    for i in range(0, accessible.childCount):
+-        newIndex = indexInParents.copy()
+-        newIndex.append(i)
+-        _createNode2(accessible.getChildAtIndex(i), e, newIndex)
+-
+-    if parentElement != None:
+-        parentElement.append(e)
+-    else:
+-        return e
++def _role_name(role):
++    name = ROLE_NAMES.get(role, 'accessible')
++    # pyatspi 2.53 renamed the printed role used by the legacy class-name
++    # locator.  Keep source XML and class-name discovery in the same dialect.
++    return 'button' if requires_button_compat and name == 'push button' else name
++
++
++def _snapshot_xml(snapshot, start_reference):
++    try:
++        result = build_snapshot_xml(snapshot, start_reference,
++                                    element_factory=etree.Element,
++                                    role_name=_role_name,
++                                    state_name=pyatspi.stateToString)
++        private_scope.check_snapshot_deadline(snapshot)
++        return result
++    except BulkSnapshotError as error:
++        raise private_scope.fail_snapshot(error) from error
++
++
++def _source_xml(accessible):
++    snapshot = private_scope.snapshot_for_source()
++    start_reference = private_scope.snapshot_start(snapshot, accessible)
++    element, _path_items = _snapshot_xml(snapshot, start_reference)
++    private_scope.check_snapshot_deadline(snapshot)
++    return element, snapshot
+ 
+ 
+ def errorFromMessage(error, message):
+@@ -138,12 +185,13 @@
+ 
+ 
+ def errorFromException(error, exception):
++    driver_diagnostics.report_error(exception, error)
+     return jsonify({'value': {'error': error, 'message': str(exception), 'stacktrace': traceback.format_exc()}})
+ 
+ 
+ @app.route('/')
+ def index():
+-    return 'Servas'
++    return 'Modified KDE AT-SPI WebDriver — AGPL-3.0-or-later. Corresponding source: <a href="/source">/source</a>'
+ 
+ # Encapsulates a Session object. Sessions are opened by the client and contain elements. A session is generally speaking
+ # an app.
+@@ -152,110 +200,19 @@
+ 
+ 
+ class Session:
+-
+     def __init__(self) -> None:
+-        self.id = str(uuid.uuid1())
+-        self.elements = {}  # a cache to hold elements between finding and interacting with
+-        self.browsing_context = None
+-        self.pid = -1
+-        # implicit deviates from spec, 0 is unreasonable
++        self.id = str(uuid.uuid4())
++        self.elements = {}
+         self.timeouts = {'script': 30000, 'pageLoad': 300000, 'implicit': 5000}
+         self.launched = False
+-
+-        blob = json.loads(request.data)
+-        # TODO the blob from ruby is much more complicated god only knows why
+-        desired_app = None
+-        desired_timeouts = None
+-        desired_environ = None
+-        if 'desiredCapabilities' in blob:
+-            if 'app' in blob['desiredCapabilities']:
+-                desired_app = blob['desiredCapabilities']['app']
+-            else:
+-                desired_app = blob['desiredCapabilities']['appium:app']
+-            if 'timeouts' in blob['desiredCapabilities']:
+-                desired_timeouts = blob['desiredCapabilities']['timeouts']
+-            if 'appium:environ' in blob['desiredCapabilities']:
+-                desired_environ = blob['desiredCapabilities']['appium:environ']
+-        else:
+-            if 'app' in blob['capabilities']['alwaysMatch']:
+-                desired_app = blob['capabilities']['alwaysMatch']['app']
+-            else:
+-                desired_app = blob['capabilities']['alwaysMatch']['appium:app']
+-            if 'timeouts' in blob['capabilities']['alwaysMatch']:
+-                desired_timeouts = blob['capabilities']['alwaysMatch']['timeouts']
+-            if 'appium:environ' in blob['capabilities']['alwaysMatch']:
+-                desired_environ = blob['capabilities']['alwaysMatch']['appium:environ']
+-
+-        if 'SELENIUM_OVERRIDE_LAUNCH' in os.environ and len(os.environ['SELENIUM_OVERRIDE_LAUNCH'].strip()) > 0:
+-            desired_app = os.environ['SELENIUM_OVERRIDE_LAUNCH']
+-            print(f'[INFO] Overriding app launch command with "{desired_app}"')
+-
+-        if desired_timeouts:
+-            if 'script' in desired_timeouts:
+-                self.timeouts['script'] = desired_timeouts['script']
+-            if 'pageLoad' in desired_timeouts:
+-                self.timeouts['pageLoad'] = desired_timeouts['pageLoad']
+-            if 'implicit' in desired_timeouts:
+-                self.timeouts['implicit'] = desired_timeouts['implicit']
+-
+-        if desired_app == 'Root':
+-            # NB: at the time of writing there can only be one desktop ever
+-            self.browsing_context = pyatspi.Registry.getDesktop(0)
+-            return
+-
+-        end_time = datetime.now() + \
+-            timedelta(milliseconds=(self.timeouts['implicit'] * 2))
+-
+-        context = Gio.AppLaunchContext()
+-        context.setenv('QT_ACCESSIBILITY', '1')
+-        context.setenv('QT_LINUX_ACCESSIBILITY_ALWAYS_ON', '1')
+-        context.setenv('KIO_DISABLE_CACHE_CLEANER', '1')  # don't dangle
+-        if isinstance(desired_environ, dict):
+-            for key, value in desired_environ.items():
+-                context.setenv(key, value)
+-
+-        def on_launched(context, info, platform_data):
+-            self.pid = platform_data['pid']
+-
+-            while datetime.now() < end_time:
+-                time.sleep(1) # do not overwhelm the bus with queries, wait a bit
+-                for desktop_index in range(pyatspi.Registry.getDesktopCount()):
+-                    desktop = pyatspi.Registry.getDesktop(desktop_index)
+-                    for app in desktop:
+-                        try:
+-                            if app.get_process_id() == self.pid:
+-                                self.browsing_context = app
+-                                break
+-                        except (gi.repository.GLib.GError, AttributeError):
+-                            print('stumbled over a broken process. ignoring...')
+-                            continue
+-                    if self.browsing_context:
+-                        break
+-                if self.browsing_context:
+-                    break
+-            if not self.browsing_context:
+-                raise RuntimeError('Failed to find application on a11y bus within time limit! It either crashed, or was too slow to start, or is stuck.')
+-
+-        context.connect("launched", on_launched)
+-
+-        if desired_app.endswith(".desktop"):
+-            appinfo = Gio.DesktopAppInfo.new(desired_app)
+-            appinfo.launch([], context)
+-            self.launched = True
+-        elif desired_app.isnumeric():
+-            on_launched(None, None, {'pid': int(desired_app)})
+-        else:
+-            appinfo = Gio.AppInfo.create_from_commandline(
+-                desired_app, None, Gio.AppInfoCreateFlags.NONE)
+-            appinfo.launch([], context)
+-            self.launched = True
++        self.pid = private_scope.pid
++        private_scope.claim(self.id, json.loads(request.data), self.timeouts)
++        self.browsing_context = private_scope.root
+ 
+     def close(self) -> None:
+-        if self.launched:
+-            try:
+-                os.kill(self.pid, signal.SIGKILL)
+-            except ProcessLookupError:
+-                pass
++        # Это attach к уже защищённому worker, не право завершать его процесс.
++        private_scope.release(self.id)
++        self.elements.clear()
+ 
+ 
+ @app.route('/session', methods=['GET', 'POST', 'DELETE'])
+@@ -274,10 +231,10 @@
+             return errorFromMessage(error='session not created',
+                                     message='Application was not found on the a11y bus for unknown reasons. It probably failed to register on the bus.'), 500
+ 
+-        return json.dumps({'value': {'sessionId': session.id, 'capabilities': {"app": session.browsing_context.name}}}), 200, {'content-type': 'application/json'}
++        return json.dumps({'value': {'sessionId': session.id, 'capabilities': {**private_scope.session_capabilities()}}}), 200, {'content-type': 'application/json'}
+     elif request.method == 'GET':
+         # TODO impl
+-        print("GET called when not expected", request)
++        driver_diagnostics.report_condition('unexpected-session-get')
+     elif request.method == 'DELETE':
+         # TODO spec review
+         return json.dumps({'value': None}), 200, {'content-type': 'application/json'}
+@@ -292,6 +249,7 @@
+             return json.dumps({'value': {'error': 'no such window'}}), 404, {'content-type': 'application/json'}
+ 
+         session.close()
++        sessions.pop(session_id, None)
+         return json.dumps({'value': None}), 200, {'content-type': 'application/json'}
+ 
+ 
+@@ -302,9 +260,7 @@
+         return json.dumps({'value': {'error': 'no such window'}}), 404, {'content-type': 'application/json'}
+ 
+     blob = json.loads(request.data)
+-    ms = blob['ms']
+-
+-    session.timeouts['implicit'] = ms
++    session.timeouts['implicit'] = validated_implicit_timeout(blob)
+     return json.dumps({'value': None})
+ 
+ 
+@@ -314,8 +270,10 @@
+     if not session:
+         return json.dumps({'value': {'error': 'no such window'}}), 404, {'content-type': 'application/json'}
+ 
+-    doc = _createNode2(session.browsing_context, None)
+-    return json.dumps({'value': etree.tostring(doc, pretty_print=False).decode("utf-8")}), 200, {'content-type': 'application/xml'}
++    doc, snapshot = _source_xml(session.browsing_context)
++    value = etree.tostring(doc, pretty_print=False).decode("utf-8")
++    private_scope.check_snapshot_deadline(snapshot)
++    return json.dumps({'value': value}), 200, {'content-type': 'application/json'}
+ 
+ 
+ # NB: custom method to get the source without json wrapper
+@@ -325,65 +283,93 @@
+     if not session:
+         return json.dumps({'value': {'error': 'no such window'}}), 404, {'content-type': 'application/json'}
+ 
+-    doc = _createNode2(session.browsing_context, None)
+-    return etree.tostring(doc, pretty_print=True).decode("utf-8"), 200, {'content-type': 'application/xml'}
++    doc, snapshot = _source_xml(session.browsing_context)
++    value = etree.tostring(doc, pretty_print=True).decode("utf-8")
++    private_scope.check_snapshot_deadline(snapshot)
++    return value, 200, {'content-type': 'application/xml'}
+ 
+ def check_requires_button_compat():
+     major, minor, _micro = pyatspi.Atspi.get_version()
+     return major > 2 or (major == 2 and minor >= 53)
+ requires_button_compat = check_requires_button_compat()
+ 
+-def locator(session, strategy, selector, start, findAll = False):
+-    end_time = datetime.now() + \
+-        timedelta(milliseconds=session.timeouts['implicit'])
+-    results = []
+-
+-    while datetime.now() < end_time:
+-        if strategy == 'xpath':
+-            doc = _createNode2(start, None)
+-            for c in doc.xpath(selector):
+-                path = [int(x) for x in c.get('path').split()]
+-                # path is relative to the app root, not our start item!
+-                item = session.browsing_context
+-                for i in path:
+-                    item = item[i]
+-                if c.get('name') != item.name or c.get('description') != item.description:
+-                    return []
+-                results.append(item)
+-        else:
+-            # In a thrilling turn of events [push button | foo] became [button | foo] as of at-spi 2.53. Add compatibility
+-            if requires_button_compat:
+-                if '[push button |' in selector:
+-                    print("    --> [push button | foo] is deprecated. Please port to [button | foo]")
+-                    selector = selector.replace('[push button |', '[button |')
+-
+-            # TODO can I switch this in python +++ raise on unmapped strategy
+-            pred = None
+-            if strategy == 'accessibility id':
+-                def pred(x): return x.accessibleId.endswith(selector) and (x.getState().contains(pyatspi.STATE_VISIBLE) and x.getState().contains(pyatspi.STATE_SENSITIVE))
+-            # pyatspi strings "[ roleName | name ]"
+-            elif strategy == 'class name':
+-                def pred(x): return str(x) == selector and (x.getState().contains(
+-                    pyatspi.STATE_VISIBLE) or x.getState().contains(pyatspi.STATE_SENSITIVE))
+-            elif strategy == 'name':
+-                def pred(x): return x.name == selector and (x.getState().contains(
+-                    pyatspi.STATE_VISIBLE) or x.getState().contains(pyatspi.STATE_SENSITIVE))
+-            elif strategy == 'description':
+-                def pred(x): return x.description == selector and (x.getState().contains(
+-                    pyatspi.STATE_VISIBLE) or x.getState().contains(pyatspi.STATE_SENSITIVE))
+-            # there are also id and accessibleId but they seem not ever set. Not sure what to make of that :shrug:
+-            if findAll:
+-                accessible = pyatspi.findAllDescendants(start, pred)
+-                if accessible:
+-                    results += accessible
++def locator(session, strategy, selector, start, findAll=False):
++    require(strategy in ('xpath', 'accessibility id', 'class name', 'name', 'description'),
++            'invalid selector', 'Неподдерживаемый locator strategy.')
++    require(isinstance(selector, str) and 0 < len(selector) <= 4096,
++            'invalid argument', 'Нужен непустой ограниченный selector.')
++    end_time = time.monotonic() + session.timeouts['implicit'] / 1000
++    selector_for_match = selector.replace('[push button |', '[button |') if (
++        requires_button_compat and '[push button |' in selector) else selector
++    while True:
++        try:
++            private_scope.assert_live()
++            private_scope.assert_member(start)
++            # Each attempt fetches a new, validated snapshot.  No record can
++            # survive an implicit-wait retry or be reused by another request.
++            snapshot = private_scope.snapshot_for_find_attempt()
++            start_reference = private_scope.snapshot_start(snapshot, start)
++            if strategy == 'xpath':
++                private_scope.check_snapshot_deadline(snapshot)
++                doc, path_items = _snapshot_xml(snapshot, start_reference)
++                private_scope.check_snapshot_deadline(snapshot)
++                try:
++                    selected = doc.xpath(selector)
++                except etree.XPathError as error:
++                    raise ScopeError('invalid selector', 'Неверный XPath.') from error
++                private_scope.check_snapshot_deadline(snapshot)
++                require(isinstance(selected, list), 'invalid selector',
++                        'XPath должен выбирать элементы.')
++                result_items = []
++                for item_xml in selected:
++                    path = item_xml.get('path') if hasattr(item_xml, 'get') else None
++                    require(path is not None and path in path_items, 'invalid selector',
++                            'XPath должен выбирать элементы дерева.')
++                    result_items.append(path_items[path])
+             else:
+-                accessible = pyatspi.findDescendant(start, pred)
+-                if accessible:
+-                    results.append(accessible)
+-        if len(results) > 0:
+-            break
+-
+-    return results
++                private_scope.check_snapshot_deadline(snapshot)
++                result_items = []
++                for item in snapshot.descendants(start_reference,
++                                                 include_start=start == session.browsing_context):
++                    states = state_ids_from_words(item.state_words)
++                    visible_or_sensitive = (int(pyatspi.STATE_VISIBLE) in states
++                                            or int(pyatspi.STATE_SENSITIVE) in states)
++                    if strategy == 'accessibility id':
++                        matches = item.automation_id == selector_for_match
++                    elif strategy == 'class name':
++                        matches = ('[%s | %s]' % (_role_name(item.role), item.name)
++                                   == selector_for_match and visible_or_sensitive)
++                    elif strategy == 'name':
++                        matches = item.name == selector_for_match and visible_or_sensitive
++                    else:
++                        matches = item.description == selector_for_match and visible_or_sensitive
++                    if matches:
++                        result_items.append(item)
++                        if not findAll and strategy != 'accessibility id':
++                            break
++                if strategy == 'accessibility id':
++                    require(len(result_items) <= 1, 'invalid selector',
++                            'AutomationId неоднозначен внутри окна.')
++
++            private_scope.check_snapshot_deadline(snapshot)
++            results = [private_scope.resolve_snapshot_item(snapshot, item)
++                       for item in result_items]
++            private_scope.check_snapshot_deadline(snapshot)
++        except ScopeError as error:
++            private_scope.invalidate_snapshot()
++            # A selected live object can disappear after the reply.  It is a
++            # normal implicit-wait retry, but only a fresh snapshot may retry it.
++            if error.code == 'stale element reference' and time.monotonic() < end_time:
++                time.sleep(min(EVENTLOOP_TIME, max(0, end_time - time.monotonic())))
++                continue
++            raise
++        except Exception:
++            private_scope.invalidate_snapshot()
++            raise
++        if results or time.monotonic() >= end_time:
++            return results if findAll else results[:1]
++        private_scope.invalidate_snapshot()
++        time.sleep(min(EVENTLOOP_TIME, max(0, end_time - time.monotonic())))
+ 
+ 
+ @app.route('/session/<session_id>/element', methods=['GET', 'POST'])
+@@ -409,7 +395,7 @@
+         return json.dumps({'value': {'error': 'no such element'}}), 404, {'content-type': 'application/json'}
+ 
+     result = results[0]
+-    unique_id = result.path.replace('/', '-')
++    unique_id = private_scope.remember(session, result)
+     session.elements[unique_id] = result
+     return json.dumps({'value': {'element-6066-11e4-a52e-4f735466cecf': unique_id}}), 200, {'content-type': 'application/json'}
+ 
+@@ -438,7 +424,7 @@
+ 
+     serializations = []
+     for result in results:
+-        unique_id = result.path.replace('/', '-')
++        unique_id = private_scope.remember(session, result)
+         session.elements[unique_id] = result
+         serializations.append({'element-6066-11e4-a52e-4f735466cecf': unique_id})
+ 
+@@ -447,40 +433,22 @@
+ 
+ @app.route('/session/<session_id>/element/<element_id>/click', methods=['GET', 'POST'])
+ def session_element_click(session_id, element_id):
+-    session = sessions[session_id]
+-    if not session:
+-        return json.dumps({'value': {'error': 'no such window'}}), 404, {'content-type': 'application/json'}
+-
+-    element = session.elements[element_id]
+-    if not element:
+-        return json.dumps({'value': {'error': 'no such element'}}), 404, {'content-type': 'application/json'}
+-
+-    action = element.queryAction()
+-    availableActions = {}
+-    for i in range(0, action.nActions):
+-        availableActions[action.getName(i)] = i
+-
+-    keys = availableActions.keys()
+-    if 'SetFocus' in keys: # this is used in addition to actual actions so focus is where it would be expected after a click
+-        action.doAction(availableActions['SetFocus'])
+-        time.sleep(EVENTLOOP_TIME)
+-
+-    if 'Set Focus' in keys: # alternative name for above
+-        action.doAction(availableActions['Set Focus'])
+-        time.sleep(EVENTLOOP_TIME)
+-
+     try:
+-        if 'Press' in keys:
+-            action.doAction(availableActions['Press'])
+-        elif 'Toggle' in keys:
+-            action.doAction(availableActions['Toggle'])
+-        elif 'ShowMenu' in keys:
+-            action.doAction(availableActions['ShowMenu'])
+-    except gi.repository.GLib.GError as e:
+-        print(e)
+-        print("Ignoring! There is a chance your application is misbehaving. Could also just be a blocked eventloop though.")
+-    time.sleep(EVENTLOOP_TIME)
+-
++        element = sessions[session_id].elements[element_id]
++        private_scope.require_interactable(element)
++        action = element.queryAction()
++        available = [action.getName(index) for index in range(action.nActions)]
++        # Avalonia публикует точный семантический click, без pointer/focus fallback.
++        names = ('click',) if element.toolkitName == 'Avalonia' else ('Press', 'Toggle', 'ShowMenu')
++        candidates = [index for index, name in enumerate(available) if name in names]
++        require(len(candidates) == 1, 'unsupported operation', 'Нет одного поддерживаемого click action.')
++        require(action.doAction(candidates[0]) is True, 'invalid element state', 'AT-SPI action отклонён.')
++    except NotImplementedError as error:
++        raise ScopeError('unsupported operation', 'Нет настоящего Action interface.') from error
++    finally:
++        # A UI mutation, including a rejected one, must never leave a discovery
++        # snapshot available to later code in the same request.
++        private_scope.invalidate_snapshot()
+     return json.dumps({'value': None}), 200, {'content-type': 'application/json'}
+ 
+ 
+@@ -535,10 +503,12 @@
+     if not element:
+         return json.dumps({'value': {'error': 'no such element'}}), 404, {'content-type': 'application/json'}
+ 
+-    if name == "accessibility-id":
++    if name in ('Name', 'name') and private_scope.is_marker(element_id):
++        return json.dumps({'value': private_scope.marker_name(element_id)}), 200, {'content-type': 'application/json'}
++    if name in ('AutomationId', 'accessibility-id'):
+         return json.dumps({'value': element.accessibleId}), 200, {'content-type': 'application/json'}
+ 
+-    if name == "name":
++    if name in ("Name", "name"):
+         return json.dumps({'value': element.name}), 200, {'content-type': 'application/json'}
+ 
+     if name == "value":
+@@ -576,7 +546,7 @@
+         return json.dumps({'value': {'error': 'no such element'}}), 404, {'content-type': 'application/json'}
+ 
+     result = results[0]
+-    unique_id = result.path.replace('/', '-')
++    unique_id = private_scope.remember(session, result)
+     session.elements[unique_id] = result
+     return json.dumps({'value': {'element-6066-11e4-a52e-4f735466cecf': unique_id}}), 200, {'content-type': 'application/json'}
+ 
+@@ -603,7 +573,7 @@
+ 
+     serializations = []
+     for result in results:
+-        unique_id = result.path.replace('/', '-')
++        unique_id = private_scope.remember(session, result)
+         session.elements[unique_id] = result
+         serializations.append({'element-6066-11e4-a52e-4f735466cecf': unique_id})
+ 
+@@ -611,37 +581,21 @@
+ 
+ @app.route('/session/<session_id>/element/<element_id>/value', methods=['POST'])
+ def session_element_value(session_id, element_id):
+-    session = sessions[session_id]
+-    if not session:
+-        return json.dumps({'value': {'error': 'no such window'}}), 404, {'content-type': 'application/json'}
+-
+-    element = session.elements[element_id]
+-    if not element:
+-        return json.dumps({'value': {'error': 'no such element'}}), 404, {'content-type': 'application/json'}
+-
+-    blob = json.loads(request.data)
+-    text = blob['text']
+-
+     try:
++        element = sessions[session_id].elements[element_id]
++        private_scope.require_interactable(element)
++        text = json.loads(request.data).get('text')
++        require(isinstance(text, str) and len(text) <= 32768, 'invalid argument', 'Неверный текст ввода.')
+         maybe_special_key_error(text)
+         offset = element.queryText().caretOffset
+-        textElement = element.queryEditableText()
+-        textElement.insertText(offset, text, len(text))
+-        return json.dumps({'value': None}), 200, {'content-type': 'application/json'}
+-    except (SeleniumSpecialKeyError, NotImplementedError) as e:
+-        print(f"falling back to synthesizing keyboard events: {e if str(e) else 'item does not support text input'}")
+-        action = element.queryAction()
+-        processed = False
+-        for i in range(0, action.nActions):
+-            if action.getName(i) == 'SetFocus' or action.getName(i) == 'Set Focus':
+-                processed = True
+-                action.doAction(i)
+-                time.sleep(EVENTLOOP_TIME) # give the focus time to apply
+-                generate_keyboard_event_text(text)
+-                break
+-        if not processed:
+-            raise RuntimeError("element's actions list didn't contain SetFocus. The element may be malformed")
+-        return json.dumps({'value': None}), 404, {'content-type': 'application/json'}
++        editable = element.queryEditableText()
++        require(editable.insertText(offset, text, len(text)) is True,
++                'invalid element state', 'EditableText отклонил ввод.')
++    except (SeleniumSpecialKeyError, NotImplementedError) as error:
++        raise ScopeError('unsupported operation', 'Нужен EditableText; глобальный ввод запрещён.') from error
++    finally:
++        private_scope.invalidate_snapshot()
++    return json.dumps({'value': None}), 200, {'content-type': 'application/json'}
+ 
+ 
+ @app.route('/session/<session_id>/execute/sync', methods=['POST'])
+@@ -654,8 +608,7 @@
+     script = cast(str, blob['script'])
+     args = cast(list, blob['args'])
+ 
+-    logger.info(script)
+-    logger.info(args)
++    driver_diagnostics.report_condition('legacy-script-command')
+ 
+     match script:
+         case "mobile: getClipboard":
+@@ -673,38 +626,16 @@
+ 
+ @app.route('/session/<session_id>/element/<element_id>/clear', methods=['POST'])
+ def session_element_clear(session_id, element_id):
+-    session = sessions[session_id]
+-    if not session:
+-        return json.dumps({'value': {'error': 'no such window'}}), 404, {'content-type': 'application/json'}
+-
+-    element = session.elements[element_id]
+-    if not element:
+-        return json.dumps({'value': {'error': 'no such element'}}), 404, {'content-type': 'application/json'}
+-
+-    characterCount = element.queryText().characterCount
+     try:
+-        textElement = element.queryEditableText()
+-        textElement.deleteText(0, characterCount)
+-        return json.dumps({'value': None}), 200, {'content-type': 'application/json'}
+-    except NotImplementedError:
+-        print("element is not text type, falling back to synthesizing keyboard events")
+-        action = element.queryAction()
+-        processed = False
+-        for i in range(0, action.nActions):
+-            if action.getName(i) == 'SetFocus' or action.getName(i) == 'Set Focus':
+-                processed = True
+-                action.doAction(i)
+-                time.sleep(EVENTLOOP_TIME) # give the focus time to apply
+-
+-                pseudo_text = ''
+-                pseudo_text += '\ue010' # end
+-                for _ in range(characterCount):
+-                    pseudo_text += '\ue003'  # backspace
+-                generate_keyboard_event_text(pseudo_text)
+-                break
+-        if not processed:
+-            raise RuntimeError("element's actions list didn't contain SetFocus. The element may be malformed")
+-        return json.dumps({'value': None}), 200, {'content-type': 'application/json'}
++        element = sessions[session_id].elements[element_id]
++        private_scope.require_interactable(element)
++        require(element.queryEditableText().setTextContents('') is True,
++                'invalid element state', 'EditableText отклонил очистку.')
++    except NotImplementedError as error:
++        raise ScopeError('unsupported operation', 'Нужен EditableText; keyboard fallback запрещён.') from error
++    finally:
++        private_scope.invalidate_snapshot()
++    return json.dumps({'value': None}), 200, {'content-type': 'application/json'}
+ 
+ 
+ @app.route('/session/<session_id>/appium/device/app_state', methods=['POST'])
+@@ -889,6 +820,7 @@
+     return_value: dict = {}
+ 
+     import cv2 as cv  # The extension is slow, so load it on demand
++    import numpy as np
+ 
+     cv_image1 = cv.imdecode(np.frombuffer(base64.b64decode(blob['firstImage']), np.uint8), cv.IMREAD_COLOR)
+     cv_image2 = cv.imdecode(np.frombuffer(base64.b64decode(blob['secondImage']), np.uint8), cv.IMREAD_COLOR)
+@@ -1011,6 +943,10 @@
+             time.sleep(EVENTLOOP_TIME)
+ 
+ def keyval_to_keycode(keyval):
++    # Закрытая original global-input ветка; semantic server не импортирует GTK/GDK.
++    gi.require_version('Gdk', '3.0')
++    gi.require_version('Gtk', '3.0')
++    from gi.repository import Gdk, Gtk
+     keymap = Gdk.Keymap.get_default()
+     ret, keys = keymap.get_entries_for_keyval(keyval)
+     if not ret:
+@@ -1020,6 +956,10 @@
+ 
+ 
+ def char_to_keyval(ch):
++    # Закрытая original global-input ветка; semantic server не импортирует GTK/GDK.
++    gi.require_version('Gdk', '3.0')
++    gi.require_version('Gtk', '3.0')
++    from gi.repository import Gdk, Gtk
+     keyval = Gdk.unicode_to_keyval(ord(ch))
+     # I Don't know why this doesn't work, also doesn't work with \033 as input. :((
+     # https://gitlab.gnome.org/GNOME/gtk/-/blob/gtk-3-24/gdk/gdkkeyuni.c
+@@ -1051,6 +991,10 @@
+ 
+ 
+ def get_clipboard(content_type):
++    # Закрытая original global-input ветка; semantic server не импортирует GTK/GDK.
++    gi.require_version('Gdk', '3.0')
++    gi.require_version('Gtk', '3.0')
++    from gi.repository import Gdk, Gtk
+     # NOTE: need a window because on wayland we must be the active window to manipulate the clipboard (currently anyway)
+     window = Gtk.Window()
+     window.set_default_size(20, 20)
+@@ -1074,6 +1018,10 @@
+ 
+ 
+ def set_clipboard(content, content_type):
++    # Закрытая original global-input ветка; semantic server не импортирует GTK/GDK.
++    gi.require_version('Gdk', '3.0')
++    gi.require_version('Gtk', '3.0')
++    from gi.repository import Gdk, Gtk
+     # NOTE: need a window because on wayland we must be the active window to manipulate the clipboard (currently anyway)
+     window = Gtk.Window()
+     window.set_default_size(20, 20)

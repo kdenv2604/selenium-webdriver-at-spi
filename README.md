@@ -29,3 +29,11 @@ It effectively enables us to write selenium-style UI tests that behind the scene
 This allows better blackbox testing than what QTest and other unit test frameworks provide, while also not relying on pixmap comparision like openqa.
 
 Check out the [wiki for documentation](https://community.kde.org/Selenium)
+
+# RU-SAR snapshot-based experimental adaptation
+
+An additional, separate experimental adaptation is available in
+[`rusar-snapshot/`](rusar-snapshot/README.md). The existing fork variant is
+retained unchanged. The snapshot variant requires a RU-SAR Avalonia provider
+with the vendor `GetSnapshot` interface and is not a general replacement for
+the existing driver.

@@ -1,0 +1,22 @@
+{
+  "upstreamCommit": "4199d3ea3ccdcaa175b5a06ed3ad8f1af498f38a",
+  "source": "https://github.com/KDE/selenium-webdriver-at-spi",
+  "upstreamFiles": {
+    "selenium-webdriver-at-spi.py": "7a929b295fe16d0dcf56e37b0a09a58c8a8914466412acb41bcbaa5d39cb84a5",
+    "app_roles.py": "9d845a17539f388eaea89c89ae17b897dadad9f4a484a0e5c6e3299b61df70fd",
+    "README.md": "ea20f483069bc500718b092fa8e42709df4dd81965c85fd06100c861c90bff09",
+    "requirements.txt": "a7a28537e3d636a6cc65e53c4709fefb43ba1758f6b423e6d98c0eb79a25da5b",
+    "AGPL-3.0-or-later.txt": "d8a6cc31abc16b6748c7a21f21611f5a1ec33f67d22ca23d7da1c19b95496bee"
+  },
+  "modifiedServerSha256": "2e3ba3aa11702df41812195212aada40a9b48902c1568d751ee0d6f52bbb94f6",
+  "patchSha256": "c6b9a7fe19a81b99abf81f1dfffbf1b87c596cf651db1768b57adeda38038a3a",
+  "license": "AGPL-3.0-or-later",
+  "reproducedFromBundledUpstream": true,
+  "modifiedScopeSha256": "dbde9d9d0bf35c760de97999f1108f8ca528fac5e0f64b9c95e5246670fd1261",
+  "bulkSnapshotSha256": "291c799f0ec7cf88d4605df45a2259051f3c399cfa08d6c434e5c61773bef0f9",
+  "snapshotXmlSha256": "af81f74371230ab749f22ec3c7bdf32ceb7eb4dd9040a1e24deddd58a3e30858",
+  "bulkPatchSha256": "5171d07061f743e095277a8601838e31c356e6d2c71491c1d9e923fbabd235f5",
+  "diagnosticsSha256": "4ba069f48db76af7a76a6df1e02c5bc355f84bd340c65576dd75d9c24b499180",
+  "startupSha256": "654c4ddd9724971a629ff173be6a62fc463be1a12439966026035e6a7610d319",
+  "canonicalChanged": true
+}

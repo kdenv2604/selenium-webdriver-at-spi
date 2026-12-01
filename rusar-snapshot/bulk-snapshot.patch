@@ -1,0 +1,1438 @@
+diff --git a/selenium-webdriver-at-spi.py b/selenium-webdriver-at-spi.py
+index 32fd1d6..2b6c31d 100644
+--- a/selenium-webdriver-at-spi.py
++++ b/selenium-webdriver-at-spi.py
+@@ -30,8 +30,10 @@ logging.getLogger("werkzeug").disabled = True
+ from gi.repository import Gio, GLib
+ 
+ import driver_diagnostics
++from bulk_snapshot import BulkSnapshotError, state_ids_from_words
++from snapshot_xml import build_snapshot_xml
+ 
+-from rusar_scope import PrivateScope, ScopeError, TreeBudget, fresh, require
++from rusar_scope import PrivateScope, ScopeError, fresh, require, validated_implicit_timeout
+ 
+ # Exposes AT-SPI as a webdriver. This is written in python because C sucks and pyatspi is a first class binding so
+ # we lose nothing but gain the reduced sucking of python.
+@@ -86,6 +88,14 @@ def guard_private_request():
+     return private_scope.guard(request, sessions)
+ 
+ 
++@app.teardown_request
++def discard_request_snapshot(_error):
++    # run_private serves one WSGI request at a time, but teardown still clears
++    # the request-local snapshot on success, handler error, and auth failure.
++    if private_scope is not None:
++        private_scope.invalidate_snapshot()
++
++
+ @app.errorhandler(ScopeError)
+ def scope_error(error):
+     driver_diagnostics.report_error(error, error.code)
+@@ -143,53 +153,31 @@ def maybe_special_key_error(text):
+     return
+ 
+ 
+-def _createNode2(accessible, parentElement, indexInParents=None, budget=None):
+-    if not accessible:
+-        return
+-    indexInParents = [] if indexInParents is None else indexInParents
+-    budget = TreeBudget() if budget is None else budget
+-    budget.visit(accessible, len(indexInParents))
+-    private_scope.assert_member(accessible)
+-    fresh(accessible)
+-    # A bit of aggressive filtering to not introspect chromium and firefox and the likes when using the desktop root.
+-    if accessible.toolkitName not in ("Avalonia", "Qt", "at-spi-registry"):
+-        return
+-
+-    roleName = accessible.getRoleName()
+-    e = None
+-    if roleName:
+-        e = etree.Element(roleName.replace(" ", "_"))
+-    else:
+-        e = etree.Element("accessible")
+-
+-    e.set("name", accessible.name)
+-    e.set("role", str(int(accessible.getRole())))
+-    e.set("description", accessible.description)
+-    if accessible.accessibleId != None:
+-        e.set("accessibility-id", accessible.accessibleId)
+-    # NB: pyatspi.getPath is bugged when the QObject has no QObject parent. Instead manually keep track of indexes.
+-    # while generating the xml.
+-    # path = pyatspi.getPath(accessible)
+-    # path is a list of ints for the indexes within the parents
+-    path_strs = [str(x) for x in indexInParents]
+-    e.set("path", ' '.join(path_strs))
+-
+-    states = []
+-    for state in accessible.getState().getStates():
+-        states.append(pyatspi.stateToString(state))
+-    e.set("states", ', '.join(states))
+-
+-    child_count = accessible.childCount
+-    require(0 <= child_count <= 512, 'unknown error', 'Дерево превысило предел детей.')
+-    for i in range(child_count):
+-        newIndex = indexInParents.copy()
+-        newIndex.append(i)
+-        _createNode2(accessible.getChildAtIndex(i), e, newIndex, budget)
+-
+-    if parentElement != None:
+-        parentElement.append(e)
+-    else:
+-        return e
++def _role_name(role):
++    name = ROLE_NAMES.get(role, 'accessible')
++    # pyatspi 2.53 renamed the printed role used by the legacy class-name
++    # locator.  Keep source XML and class-name discovery in the same dialect.
++    return 'button' if requires_button_compat and name == 'push button' else name
++
++
++def _snapshot_xml(snapshot, start_reference):
++    try:
++        result = build_snapshot_xml(snapshot, start_reference,
++                                    element_factory=etree.Element,
++                                    role_name=_role_name,
++                                    state_name=pyatspi.stateToString)
++        private_scope.check_snapshot_deadline(snapshot)
++        return result
++    except BulkSnapshotError as error:
++        raise private_scope.fail_snapshot(error) from error
++
++
++def _source_xml(accessible):
++    snapshot = private_scope.snapshot_for_source()
++    start_reference = private_scope.snapshot_start(snapshot, accessible)
++    element, _path_items = _snapshot_xml(snapshot, start_reference)
++    private_scope.check_snapshot_deadline(snapshot)
++    return element, snapshot
+ 
+ 
+ def errorFromMessage(error, message):
+@@ -272,9 +260,7 @@ def session_implicit_wait(session_id):
+         return json.dumps({'value': {'error': 'no such window'}}), 404, {'content-type': 'application/json'}
+ 
+     blob = json.loads(request.data)
+-    ms = blob['ms']
+-
+-    session.timeouts['implicit'] = ms
++    session.timeouts['implicit'] = validated_implicit_timeout(blob)
+     return json.dumps({'value': None})
+ 
+ 
+@@ -284,8 +270,10 @@ def session_source(session_id):
+     if not session:
+         return json.dumps({'value': {'error': 'no such window'}}), 404, {'content-type': 'application/json'}
+ 
+-    doc = _createNode2(session.browsing_context, None)
+-    return json.dumps({'value': etree.tostring(doc, pretty_print=False).decode("utf-8")}), 200, {'content-type': 'application/json'}
++    doc, snapshot = _source_xml(session.browsing_context)
++    value = etree.tostring(doc, pretty_print=False).decode("utf-8")
++    private_scope.check_snapshot_deadline(snapshot)
++    return json.dumps({'value': value}), 200, {'content-type': 'application/json'}
+ 
+ 
+ # NB: custom method to get the source without json wrapper
+@@ -295,8 +283,10 @@ def session_source_raw(session_id):
+     if not session:
+         return json.dumps({'value': {'error': 'no such window'}}), 404, {'content-type': 'application/json'}
+ 
+-    doc = _createNode2(session.browsing_context, None)
+-    return etree.tostring(doc, pretty_print=True).decode("utf-8"), 200, {'content-type': 'application/xml'}
++    doc, snapshot = _source_xml(session.browsing_context)
++    value = etree.tostring(doc, pretty_print=True).decode("utf-8")
++    private_scope.check_snapshot_deadline(snapshot)
++    return value, 200, {'content-type': 'application/xml'}
+ 
+ def check_requires_button_compat():
+     major, minor, _micro = pyatspi.Atspi.get_version()
+@@ -309,48 +299,76 @@ def locator(session, strategy, selector, start, findAll=False):
+     require(isinstance(selector, str) and 0 < len(selector) <= 4096,
+             'invalid argument', 'Нужен непустой ограниченный selector.')
+     end_time = time.monotonic() + session.timeouts['implicit'] / 1000
++    selector_for_match = selector.replace('[push button |', '[button |') if (
++        requires_button_compat and '[push button |' in selector) else selector
+     while True:
+-        private_scope.assert_live()
+-        private_scope.assert_member(start)
+-        results = []
+-        if strategy == 'xpath':
+-            doc = _createNode2(start, None)
+-            try:
+-                selected = doc.xpath(selector)
+-            except etree.XPathError as error:
+-                raise ScopeError('invalid selector', 'Неверный XPath.') from error
+-            require(isinstance(selected, list), 'invalid selector', 'XPath должен выбирать элементы.')
+-            for item_xml in selected:
+-                require(hasattr(item_xml, 'get') and item_xml.get('path') is not None,
+-                        'invalid selector', 'XPath должен выбирать элементы дерева.')
+-                item = start
+-                for index in map(int, item_xml.get('path').split()):
+-                    item = item.getChildAtIndex(index)
+-                private_scope.assert_member(item)
+-                fresh(item)
+-                if item_xml.get('name') != item.name or item_xml.get('description') != item.description:
+-                    raise ScopeError('stale element reference', 'Дерево изменилось во время XPath.')
+-                results.append(item)
+-        else:
+-            if requires_button_compat and '[push button |' in selector:
+-                selector = selector.replace('[push button |', '[button |')
+-            for item in private_scope.walk(start, include_start=start == session.browsing_context):
++        try:
++            private_scope.assert_live()
++            private_scope.assert_member(start)
++            # Each attempt fetches a new, validated snapshot.  No record can
++            # survive an implicit-wait retry or be reused by another request.
++            snapshot = private_scope.snapshot_for_find_attempt()
++            start_reference = private_scope.snapshot_start(snapshot, start)
++            if strategy == 'xpath':
++                private_scope.check_snapshot_deadline(snapshot)
++                doc, path_items = _snapshot_xml(snapshot, start_reference)
++                private_scope.check_snapshot_deadline(snapshot)
++                try:
++                    selected = doc.xpath(selector)
++                except etree.XPathError as error:
++                    raise ScopeError('invalid selector', 'Неверный XPath.') from error
++                private_scope.check_snapshot_deadline(snapshot)
++                require(isinstance(selected, list), 'invalid selector',
++                        'XPath должен выбирать элементы.')
++                result_items = []
++                for item_xml in selected:
++                    path = item_xml.get('path') if hasattr(item_xml, 'get') else None
++                    require(path is not None and path in path_items, 'invalid selector',
++                            'XPath должен выбирать элементы дерева.')
++                    result_items.append(path_items[path])
++            else:
++                private_scope.check_snapshot_deadline(snapshot)
++                result_items = []
++                for item in snapshot.descendants(start_reference,
++                                                 include_start=start == session.browsing_context):
++                    states = state_ids_from_words(item.state_words)
++                    visible_or_sensitive = (int(pyatspi.STATE_VISIBLE) in states
++                                            or int(pyatspi.STATE_SENSITIVE) in states)
++                    if strategy == 'accessibility id':
++                        matches = item.automation_id == selector_for_match
++                    elif strategy == 'class name':
++                        matches = ('[%s | %s]' % (_role_name(item.role), item.name)
++                                   == selector_for_match and visible_or_sensitive)
++                    elif strategy == 'name':
++                        matches = item.name == selector_for_match and visible_or_sensitive
++                    else:
++                        matches = item.description == selector_for_match and visible_or_sensitive
++                    if matches:
++                        result_items.append(item)
++                        if not findAll and strategy != 'accessibility id':
++                            break
+                 if strategy == 'accessibility id':
+-                    matches = item.accessibleId == selector
+-                elif strategy == 'class name':
+-                    matches = str(item) == selector and (item.getState().contains(pyatspi.STATE_VISIBLE) or item.getState().contains(pyatspi.STATE_SENSITIVE))
+-                elif strategy == 'name':
+-                    matches = item.name == selector and (item.getState().contains(pyatspi.STATE_VISIBLE) or item.getState().contains(pyatspi.STATE_SENSITIVE))
+-                else:
+-                    matches = item.description == selector and (item.getState().contains(pyatspi.STATE_VISIBLE) or item.getState().contains(pyatspi.STATE_SENSITIVE))
+-                if matches:
+-                    results.append(item)
+-                    if not findAll and strategy != 'accessibility id':
+-                        break
+-            if strategy == 'accessibility id':
+-                require(len(results) <= 1, 'invalid selector', 'AutomationId неоднозначен внутри окна.')
++                    require(len(result_items) <= 1, 'invalid selector',
++                            'AutomationId неоднозначен внутри окна.')
++
++            private_scope.check_snapshot_deadline(snapshot)
++            results = [private_scope.resolve_snapshot_item(snapshot, item)
++                       for item in result_items]
++            private_scope.check_snapshot_deadline(snapshot)
++        except ScopeError as error:
++            private_scope.invalidate_snapshot()
++            # A selected live object can disappear after the reply.  It is a
++            # normal implicit-wait retry, but only a fresh snapshot may retry it.
++            if error.code == 'stale element reference' and time.monotonic() < end_time:
++                time.sleep(min(EVENTLOOP_TIME, max(0, end_time - time.monotonic())))
++                continue
++            raise
++        except Exception:
++            private_scope.invalidate_snapshot()
++            raise
+         if results or time.monotonic() >= end_time:
+             return results if findAll else results[:1]
++        private_scope.invalidate_snapshot()
+         time.sleep(min(EVENTLOOP_TIME, max(0, end_time - time.monotonic())))
+ 
+ 
+@@ -415,9 +433,9 @@ def session_element2(session_id=None):
+ 
+ @app.route('/session/<session_id>/element/<element_id>/click', methods=['GET', 'POST'])
+ def session_element_click(session_id, element_id):
+-    element = sessions[session_id].elements[element_id]
+-    private_scope.require_interactable(element)
+     try:
++        element = sessions[session_id].elements[element_id]
++        private_scope.require_interactable(element)
+         action = element.queryAction()
+         available = [action.getName(index) for index in range(action.nActions)]
+         # Avalonia публикует точный семантический click, без pointer/focus fallback.
+@@ -427,6 +445,10 @@ def session_element_click(session_id, element_id):
+         require(action.doAction(candidates[0]) is True, 'invalid element state', 'AT-SPI action отклонён.')
+     except NotImplementedError as error:
+         raise ScopeError('unsupported operation', 'Нет настоящего Action interface.') from error
++    finally:
++        # A UI mutation, including a rejected one, must never leave a discovery
++        # snapshot available to later code in the same request.
++        private_scope.invalidate_snapshot()
+     return json.dumps({'value': None}), 200, {'content-type': 'application/json'}
+ 
+ 
+@@ -559,11 +581,11 @@ def session_element_elements(session_id, element_id):
+ 
+ @app.route('/session/<session_id>/element/<element_id>/value', methods=['POST'])
+ def session_element_value(session_id, element_id):
+-    element = sessions[session_id].elements[element_id]
+-    private_scope.require_interactable(element)
+-    text = json.loads(request.data).get('text')
+-    require(isinstance(text, str) and len(text) <= 32768, 'invalid argument', 'Неверный текст ввода.')
+     try:
++        element = sessions[session_id].elements[element_id]
++        private_scope.require_interactable(element)
++        text = json.loads(request.data).get('text')
++        require(isinstance(text, str) and len(text) <= 32768, 'invalid argument', 'Неверный текст ввода.')
+         maybe_special_key_error(text)
+         offset = element.queryText().caretOffset
+         editable = element.queryEditableText()
+@@ -571,6 +593,8 @@ def session_element_value(session_id, element_id):
+                 'invalid element state', 'EditableText отклонил ввод.')
+     except (SeleniumSpecialKeyError, NotImplementedError) as error:
+         raise ScopeError('unsupported operation', 'Нужен EditableText; глобальный ввод запрещён.') from error
++    finally:
++        private_scope.invalidate_snapshot()
+     return json.dumps({'value': None}), 200, {'content-type': 'application/json'}
+ 
+ 
+@@ -602,13 +626,15 @@ def session_execute(session_id):
+ 
+ @app.route('/session/<session_id>/element/<element_id>/clear', methods=['POST'])
+ def session_element_clear(session_id, element_id):
+-    element = sessions[session_id].elements[element_id]
+-    private_scope.require_interactable(element)
+     try:
++        element = sessions[session_id].elements[element_id]
++        private_scope.require_interactable(element)
+         require(element.queryEditableText().setTextContents('') is True,
+                 'invalid element state', 'EditableText отклонил очистку.')
+     except NotImplementedError as error:
+         raise ScopeError('unsupported operation', 'Нужен EditableText; keyboard fallback запрещён.') from error
++    finally:
++        private_scope.invalidate_snapshot()
+     return json.dumps({'value': None}), 200, {'content-type': 'application/json'}
+ 
+ 
+diff --git a/rusar_scope.py b/rusar_scope.py
+index b95cf76..fe34a24 100644
+--- a/rusar_scope.py
++++ b/rusar_scope.py
+@@ -11,10 +11,11 @@ import re
+ import stat
+ import subprocess
+ import sys
+-import time
+ import uuid
+ 
+ import driver_diagnostics
++from bulk_snapshot import (BulkSnapshotError, ObjectRef, RequestSnapshotCache,
++                           SnapshotFetcher)
+ 
+ MARKER_ID = re.compile(r'RuSar\.CI\.Readiness\.v1/[0-9a-f]{32}\Z')
+ UNIQUE_NAME = re.compile(r':[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+\Z')
+@@ -37,6 +38,14 @@ def require(condition, code, message):
+         raise ScopeError(code, message)
+ 
+ 
++def validated_implicit_timeout(blob):
++    """Keep the legacy endpoint inside the same W3C implicit-wait bound."""
++    value = blob.get('ms') if type(blob) is dict else None
++    require(type(value) is int and 0 <= value <= 300000,
++            'invalid argument', 'Неверный timeout.')
++    return value
++
++
+ def fresh(node):
+     node.clear_cache()
+     return node
+@@ -87,46 +96,6 @@ def process_identity(pid):
+     return hashlib.sha256(f'{sys.platform}:{pid}:{uid}:{stamp}'.encode()).hexdigest()
+ 
+ 
+-class TreeBudget:
+-    # По решению владельца бюджет одного полного обхода —6секунд; ожидания
+-    # готовности UI и лимиты глубины/узлов этим не изменяются.
+-    SECONDS = 6
+-
+-    def __init__(self):
+-        self.visited = []
+-        self.deadline = time.monotonic() + self.SECONDS
+-
+-    def visit(self, node, depth):
+-        # Диагностика 08.11.2026: сохраняем прежний short-circuit порядок и
+-        # однократность проверок. Пропущенные count/clock остаются null, а не
+-        # считываются дополнительно ради отчёта; узлы и текст UI не логируются.
+-        reason, count, observed = 1, None, None
+-        allowed = node is not None
+-        if allowed:
+-            reason = 2
+-            allowed = depth <= 64
+-        if allowed:
+-            reason = 3
+-            count = len(self.visited)
+-            allowed = count < 512
+-        if allowed:
+-            reason = 4
+-            observed = time.monotonic()
+-            allowed = observed < self.deadline
+-        if allowed:
+-            reason = 5
+-            allowed = node not in self.visited
+-        if not allowed:
+-            diagnostic = {'schema': 'ru-sar.tree-budget-failure/1', 'reason': reason,
+-                          'budgetMs': self.SECONDS * 1000,
+-                          'visitedCount': count, 'depth': depth if type(depth) is int else None,
+-                          'elapsedMs': None if observed is None else round(
+-                              max(0.0, observed - (self.deadline - self.SECONDS)) * 1000, 3)}
+-            driver_diagnostics.report_tree_budget(diagnostic)
+-        require(allowed, 'unknown error', 'Цикл или превышение предела живого дерева.')
+-        self.visited.append(node)
+-
+-
+ @dataclass(frozen=True)
+ class MarkerPin:
+     connection: object
+@@ -210,6 +179,7 @@ class PrivateScope:
+         self.binding_id, self.active = str(uuid.uuid4()), None
+         self.markers = {}
+         self.atomic = AtomicName(gio, glib, config['busAddress'])
++        self._snapshot_cache = None
+         try:
+             require(atspi.Registry.getDesktopCount() == 1, 'no such window', 'Private registry неоднозначен.')
+             self.desktop = atspi.Registry.getDesktop(0)
+@@ -219,11 +189,29 @@ class PrivateScope:
+             self.sender = self.application.app.bus_name
+             require(isinstance(self.sender, str) and UNIQUE_NAME.fullmatch(self.sender),
+                     'no such window', 'Нет unique peer application.')
+-            roots = [node for node in self.walk(self.application, check_member=False) if node.accessibleId == self.root_id]
+-            require(len(roots) == 1, 'no such window', 'Нет одного точного root окна.')
+-            self.root = roots[0]
++            self._application_ref = ObjectRef(self.sender, self.application.path)
++            # Bootstrap uses the same bounded vendor snapshot as discovery.  It
++            # never falls back to a remote application walk: the exact root is
++            # selected locally by AutomationId, then reached through its one
++            # validated index path before the path is pinned for future fetches.
++            bootstrap = SnapshotFetcher(
++                self.atomic.connection, gio, sender=self.sender,
++                application_path=self._application_ref.path).fetch()
++            root_item = bootstrap.unique_item_with_automation_id(self.root_id)
++            self.root = self._resolve_bootstrap_root(bootstrap, root_item)
++            self._root_ref = root_item.ref
+             require(fresh(self.root).toolkitName == 'Avalonia', 'session not created', 'Root не является Avalonia.')
+             self.assert_live()
++            # The vendor extension supplements standard Cache.GetItems with
++            # AutomationId. It is request-local only: lookup/XML may use the
++            # snapshot, but actions still narrowly prove the live element.
++            self._snapshot_cache = RequestSnapshotCache(SnapshotFetcher(
++                self.atomic.connection, gio, sender=self.sender,
++                application_path=self._application_ref.path, root_path=self._root_ref.path,
++                root_automation_id=self.root_id))
++        except BulkSnapshotError as error:
++            self.atomic.close()
++            raise self._scope_snapshot_error(error) from error
+         except BaseException:
+             self.atomic.close()
+             raise
+@@ -274,22 +262,29 @@ class PrivateScope:
+                 return True
+         return node in self.children(parent)
+ 
+-    def walk(self, start, include_start=True, check_member=True):
+-        budget = TreeBudget()
+-        pending = [(start, 0)] if include_start else [(child, 1) for child in self.children(start)]
+-        while pending:
+-            node, depth = pending.pop()
+-            budget.visit(node, depth)
+-            if check_member:
+-                # _within начинает с этих же fresh/PID/peer проверок и затем
+-                # подтверждает всю цепочку до root. Не делаем их дважды подряд.
+-                self.assert_member(node)
+-            else:
+-                fresh(node)
+-                require(node.get_process_id() == self.pid and node.app.bus_name == self.sender,
+-                        'stale element reference', 'Узел вышел из PID/unique peer.')
+-            yield node
+-            pending.extend((child, depth + 1) for child in reversed(self.children(node)))
++    def _resolve_bootstrap_root(self, snapshot, root_item):
++        """Reach only the selected bootstrap root; never enumerate its siblings."""
++        try:
++            indexes = snapshot.relative_indexes(self._application_ref, root_item.ref)
++            expected = snapshot.item_for(self._application_ref)
++            node = fresh(self.application)
++            self._assert_snapshot_node(node, expected)
++            require(node.get_process_id() == self.pid, 'stale element reference',
++                    'Application PID изменился во время bootstrap snapshot.')
++            for index in indexes:
++                expected = snapshot.item_for(expected.children[index])
++                node = fresh(node).getChildAtIndex(index)
++                require(node is not None, 'stale element reference',
++                        'Живое дерево изменилось после bootstrap snapshot.')
++                self._assert_snapshot_node(node, expected)
++                require(node.get_process_id() == self.pid, 'stale element reference',
++                        'Root PID изменился во время bootstrap snapshot.')
++            return node
++        except (BulkSnapshotError, ScopeError):
++            raise
++        except Exception as error:
++            raise ScopeError('stale element reference',
++                             'Живое дерево изменилось после bootstrap snapshot.') from error
+ 
+     def _within(self, node, ancestor):
+         for _ in range(65):
+@@ -343,6 +338,104 @@ class PrivateScope:
+         require(self.active == session_id, 'invalid session id', 'Чужая сессия.')
+         self.active = None
+         self.markers.clear()
++        self.invalidate_snapshot()
++
++    def begin_request(self):
++        # A direct marker Name read remains independent of this cache. Clearing
++        # here means no snapshot can cross an HTTP request boundary.
++        self._snapshot_cache.begin_request()
++
++    def invalidate_snapshot(self):
++        if self._snapshot_cache is not None:
++            self._snapshot_cache.invalidate()
++
++    @staticmethod
++    def _scope_snapshot_error(error):
++        driver_diagnostics.report_bulk_snapshot(error.diagnostic)
++        return ScopeError(error.code, str(error))
++
++    def fail_snapshot(self, error):
++        self.invalidate_snapshot()
++        return self._scope_snapshot_error(error)
++
++    def check_snapshot_deadline(self, snapshot):
++        try:
++            snapshot.ensure_within_deadline()
++        except BulkSnapshotError as error:
++            raise self.fail_snapshot(error) from error
++
++    def snapshot_for_source(self):
++        try:
++            return self._snapshot_cache.current()
++        except BulkSnapshotError as error:
++            self.invalidate_snapshot()
++            raise self._scope_snapshot_error(error) from error
++
++    def snapshot_for_find_attempt(self):
++        # Every implicit-wait attempt replaces the snapshot instead of relying
++        # on Cache change signals or a long-lived object graph.
++        try:
++            return self._snapshot_cache.begin_find_attempt()
++        except BulkSnapshotError as error:
++            self.invalidate_snapshot()
++            raise self._scope_snapshot_error(error) from error
++
++    def snapshot_start(self, snapshot, node):
++        reference = ObjectRef(node.app.bus_name, node.path)
++        require(type(reference.sender) is str and type(reference.path) is str
++                and reference.sender == self.sender,
++                'stale element reference', 'Начальный элемент вне закреплённого peer.')
++        try:
++            # This rejects a different window even if it belongs to the same
++            # application/unique peer.
++            snapshot.relative_indexes(self._root_ref, reference)
++            return reference
++        except BulkSnapshotError as error:
++            self.invalidate_snapshot()
++            raise self._scope_snapshot_error(error) from error
++
++    def resolve_snapshot_item(self, snapshot, item):
++        """Narrowly prove a selected snapshot row still denotes the live node.
++
++        No full per-node AT-SPI walk is used for lookup or source XML. Only a
++        selected result follows its bounded snapshot indexes from the pinned
++        root, then runs the existing PID/peer/root membership verification.
++        """
++        try:
++            indexes = snapshot.relative_indexes(self._root_ref, item.ref)
++            expected = snapshot.item_for(self._root_ref)
++            node = fresh(self.root)
++            self._assert_snapshot_node(node, expected)
++            for index in indexes:
++                reference = expected.children[index]
++                expected = snapshot.item_for(reference)
++                node = fresh(node).getChildAtIndex(index)
++                require(node is not None, 'stale element reference',
++                        'Живое дерево изменилось после bulk snapshot.')
++                self._assert_snapshot_node(node, expected)
++            self.assert_member(node)
++            # The bounded snapshot deadline includes result selection.  Native
++            # live checks remain intentionally uncancellable identity guards,
++            # so reject their result when they return after that deadline.
++            snapshot.ensure_within_deadline()
++            return node
++        except BulkSnapshotError as error:
++            self.invalidate_snapshot()
++            raise self._scope_snapshot_error(error) from error
++        except ScopeError:
++            self.invalidate_snapshot()
++            raise
++        except Exception as error:
++            self.invalidate_snapshot()
++            raise ScopeError('stale element reference',
++                             'Живое дерево изменилось после bulk snapshot.') from error
++
++    def _assert_snapshot_node(self, node, item):
++        fresh(node)
++        require(node.app.bus_name == item.ref.sender and node.path == item.ref.path,
++                'stale element reference', 'Object reference изменился после bulk snapshot.')
++        require((node.accessibleId or '') == item.automation_id, 'stale element reference',
++                'AutomationId изменился после bulk snapshot.')
+ 
+     def remember(self, session, node):
+         self.assert_member(node)
+@@ -379,6 +472,7 @@ class PrivateScope:
+             request.headers.get('Authorization', ''), 'Bearer ' + self.token),
+             'invalid argument', 'Нужна авторизация private loopback.',)
+         require(request.endpoint in self.allowed, 'unsupported operation', 'Маршрут не входит в semantic scope.')
++        self.begin_request()
+         if request.method == 'POST':
+             require(request.mimetype == 'application/json', 'invalid argument', 'Нужен application/json.')
+             try:
+diff --git a/driver_diagnostics.py b/driver_diagnostics.py
+index b5bbc88..66276ca 100644
+--- a/driver_diagnostics.py
++++ b/driver_diagnostics.py
+@@ -10,9 +10,9 @@ LEVELS = ('minimum', 'maximum')
+ _level = 'minimum'
+ _TREE_CONDITIONS = {1: 'null-node', 2: 'depth-limit', 3: 'node-limit',
+                     4: 'deadline', 5: 'duplicate-node'}
+-_FILES = frozenset(('rusar_scope.py', 'run_private.py', 'source_offer.py',
++_FILES = frozenset(('bulk_snapshot.py', 'rusar_scope.py', 'run_private.py', 'source_offer.py',
+                     'selenium-webdriver-at-spi.py', 'driver_diagnostics.py'))
+-_FUNCTIONS = frozenset(['__init__', '_a11y_event_listener', '_child_count', '_contains_child', '_createNode2', '_within', 'assert_connection', 'assert_live', 'assert_member', 'calculate_matched_rect', 'char_to_keyval', 'check_requires_button_compat', 'children', 'claim', 'close', 'configure_private', 'descriptor', 'download', 'errorFromException', 'errorFromMessage', 'fresh', 'generate_keyboard_event_text', 'get_clipboard', 'guard', 'guard_private_request', 'identity_check', 'index', 'is_marker', 'keyval_to_keycode', 'listing', 'locator', 'main', 'marker_name', 'maybe_special_key_error', 'pin', 'private_config', 'process_identity', 'read', 'release', 'remember', 'replace_definition', 'replace_once', 'require', 'require_interactable', 'scope_error', 'session', 'session_actions', 'session_appium_compare_images', 'session_appium_device_app_state', 'session_appium_device_get_clipboard', 'session_appium_device_press_keycode', 'session_appium_device_set_clipboard', 'session_appium_device_terminate_app', 'session_appium_element_value', 'session_appium_screenshot', 'session_capabilities', 'session_delete', 'session_element', 'session_element2', 'session_element_attribute', 'session_element_clear', 'session_element_click', 'session_element_displayed', 'session_element_element', 'session_element_elements', 'session_element_enabled', 'session_element_rect', 'session_element_selected', 'session_element_text', 'session_element_value', 'session_execute', 'session_implicit_wait', 'session_source', 'session_source_raw', 'session_timeouts', 'set_clipboard', 'source_download', 'source_offer', 'spin_glib_main_context', 'status', 'unique_json', 'unknown_error', 'visit', 'walk', 'write_new'])
++_FUNCTIONS = frozenset(['__init__', '_a11y_event_listener', '_assert_snapshot_node', '_child_count', '_contains_child', '_resolve_bootstrap_root', '_role_name', '_snapshot_xml', '_source_xml', '_within', 'assert_connection', 'assert_live', 'assert_member', 'build_snapshot_xml', 'calculate_matched_rect', 'char_to_keyval', 'check_requires_button_compat', 'check_snapshot_deadline', 'children', 'claim', 'close', 'configure_private', 'descriptor', 'discard_request_snapshot', 'download', 'ensure_within_deadline', 'errorFromException', 'errorFromMessage', 'fail_snapshot', 'fresh', 'generate_keyboard_event_text', 'get_clipboard', 'guard', 'guard_private_request', 'identity_check', 'index', 'is_marker', 'keyval_to_keycode', 'listing', 'locator', 'main', 'marker_name', 'maybe_special_key_error', 'pin', 'private_config', 'process_identity', 'read', 'release', 'remember', 'replace_definition', 'replace_once', 'require', 'require_interactable', 'scope_error', 'session', 'session_actions', 'session_appium_compare_images', 'session_appium_device_app_state', 'session_appium_device_get_clipboard', 'session_appium_device_press_keycode', 'session_appium_device_set_clipboard', 'session_appium_device_terminate_app', 'session_appium_element_value', 'session_appium_screenshot', 'session_capabilities', 'session_delete', 'session_element', 'session_element2', 'session_element_attribute', 'session_element_clear', 'session_element_click', 'session_element_displayed', 'session_element_element', 'session_element_elements', 'session_element_enabled', 'session_element_rect', 'session_element_selected', 'session_element_text', 'session_element_value', 'session_execute', 'session_implicit_wait', 'session_source', 'session_source_raw', 'session_timeouts', 'set_clipboard', 'source_download', 'source_offer', 'spin_glib_main_context', 'status', 'unique_json', 'unknown_error', 'validated_implicit_timeout', 'write_new'])
+ _ERRORS = frozenset(('invalid session id', 'no such window', 'no such element',
+                      'unknown command', 'stale element reference', 'unknown error',
+                      'session not created', 'unsupported operation', 'invalid argument',
+@@ -42,7 +42,7 @@ def _write(prefix, record):
+ 
+ 
+ def report_condition(condition):
+-    if condition not in ('unexpected-session-get', 'legacy-script-command'):
++    if condition not in ('unexpected-session-get', 'legacy-script-command', 'bulk-snapshot-failure'):
+         condition = 'driver-condition'
+     _write('RUSAR_DRIVER_DIAGNOSTIC ',
+            {'schema': 'ru-sar.driver-diagnostic/1', 'level': _level,
+@@ -59,6 +59,28 @@ def report_tree_budget(diagnostic):
+                 'condition': _TREE_CONDITIONS.get(diagnostic['reason'], 'tree-guard')})
+ 
+ 
++def report_bulk_snapshot(diagnostic):
++    """Report only a safe protocol category by default.
++
++    A D-Bus error name has no request/UI payload, but it is still useful only
++    to an operator who deliberately selected maximum diagnostics.
++    """
++    try:
++        reason = diagnostic.get('reason') if isinstance(diagnostic, dict) else None
++        if _level != 'maximum':
++            report_condition('bulk-snapshot-failure')
++            return
++        record = {'schema': 'ru-sar.bulk-snapshot-failure/1', 'level': _level,
++                  'reason': reason if reason in ('method-error', 'foreign-or-invalid-reply',
++                                                  'snapshot-rejected') else 'snapshot-rejected'}
++        error_name = diagnostic.get('dbusErrorName') if isinstance(diagnostic, dict) else None
++        if isinstance(error_name, str) and 0 < len(error_name) <= 256:
++            record['dbusErrorName'] = error_name
++        _write('RUSAR_BULK_SNAPSHOT_FAILURE ', record)
++    except Exception:
++        pass  # Diagnostics must never replace the WebDriver result.
++
++
+ def report_error(error, code):
+     try:
+         # Не выводим str(error), HTTP-запрос, source line, locals, абсолютные
+diff --git a/bulk_snapshot.py b/bulk_snapshot.py
+new file mode 100644
+index 0000000..a207a29
+--- /dev/null
++++ b/bulk_snapshot.py
+@@ -0,0 +1,388 @@
++# SPDX-License-Identifier: AGPL-3.0-or-later
++# SPDX-FileCopyrightText: 2026 RU-SAR contributors
++"""Request-local AT-SPI bulk snapshot validation and transport.
++
++The standard AT-SPI Cache.GetItems reply deliberately has no AutomationId.
++The private Avalonia extension adds it as the final field, so this module only
++accepts the vendor snapshot for identity-based WebDriver discovery.  It never
++keeps a snapshot across HTTP requests and never treats the cache as authority
++for a later action; the caller must narrowly revalidate a selected element.
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass, field
++import re
++import time
++from typing import Callable, Iterable, Mapping
++
++
++CACHE_PATH = '/org/a11y/atspi/cache'
++VENDOR_INTERFACE = 'org.a11y.atspi.Cache.Avalonia'
++VENDOR_METHOD = 'GetSnapshot'
++VENDOR_REPLY_SIGNATURE = '(a((so)(so)(so)iiassusaus))'
++NULL_PATH = '/org/a11y/atspi/null'
++MAX_NODES = 512
++MAX_DEPTH = 64
++SNAPSHOT_SECONDS = 3
++# pyatspi 2.46 and the Avalonia provider both expose AT-SPI states 0..43;
++# 44 is the STATE_LAST_DEFINED sentinel, not a valid state bit.  Cache `au`
++# carries 32 state bits per word, rather than an array of state IDs.
++AT_SPI_STATE_LAST_DEFINED = 44
++STATE_WORD_BITS = 32
++STATE_WORD_COUNT = (AT_SPI_STATE_LAST_DEFINED + STATE_WORD_BITS - 1) // STATE_WORD_BITS
++
++_UNIQUE_NAME = re.compile(r':[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+\Z')
++_OBJECT_PATH = re.compile(r'/(?:[A-Za-z0-9_]+(?:/[A-Za-z0-9_]+)*)?\Z')
++_DBUS_ERROR_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+\Z')
++
++
++class BulkSnapshotError(Exception):
++    """A closed failure: callers must discard the current request snapshot."""
++
++    def __init__(self, code: str, message: str, diagnostic: dict[str, str] | None = None):
++        super().__init__(message)
++        self.code = code
++        self.diagnostic = diagnostic or {'reason': 'snapshot-rejected'}
++
++
++def _require(condition: bool, code: str, message: str) -> None:
++    if not condition:
++        raise BulkSnapshotError(code, message)
++
++
++@dataclass(frozen=True, order=True)
++class ObjectRef:
++    sender: str
++    path: str
++
++
++NULL_REF = ObjectRef('', NULL_PATH)
++
++
++@dataclass(frozen=True)
++class SnapshotItem:
++    ref: ObjectRef
++    application: ObjectRef
++    parent: ObjectRef
++    index: int
++    child_count: int
++    interfaces: tuple[str, ...]
++    name: str
++    role: int
++    description: str
++    state_words: tuple[int, ...]
++    automation_id: str
++    children: tuple[ObjectRef, ...] = field(default_factory=tuple)
++
++
++class Snapshot:
++    """A validated, closed tree for one response to GetSnapshot."""
++
++    def __init__(self, items: Mapping[ObjectRef, SnapshotItem], application: ObjectRef,
++                 root: ObjectRef | None, now: Callable[[], float], deadline: float):
++        self.items = dict(items)
++        self.application = application
++        self.root = root
++        self._now = now
++        self._deadline = deadline
++
++    def _check_time(self) -> None:
++        _require(self._now() < self._deadline, 'unknown error',
++                 'Превышен трёхсекундный бюджет bulk snapshot.')
++
++    def ensure_within_deadline(self) -> None:
++        """Check the shared bulk deadline after local XML/XPath work.
++
++        Live AT-SPI revalidation is deliberately outside a hard transport cap:
++        a native getter may block, but callers must reject its result if it
++        returns after the snapshot's three-second acquisition/selection budget.
++        """
++        self._check_time()
++
++    @classmethod
++    def parse(cls, raw_items: object, *, sender: str, application_path: str,
++              root_path: str | None = None, root_automation_id: str | None = None,
++              now: Callable[[], float] = time.monotonic, deadline: float | None = None) -> 'Snapshot':
++        start = now()
++        deadline = start + SNAPSHOT_SECONDS if deadline is None else deadline
++        application = ObjectRef(sender, application_path)
++        _require((root_path is None) == (root_automation_id is None), 'unknown error',
++                 'Неполная привязка root bulk snapshot.')
++        root = ObjectRef(sender, root_path) if root_path is not None else None
++        _validate_ref(application, sender, allow_null=False)
++        if root is not None:
++            _validate_ref(root, sender, allow_null=False)
++        _require(type(raw_items) in (list, tuple), 'unknown error',
++                 'Неверный массив bulk snapshot.')
++        _require(len(raw_items) <= MAX_NODES, 'unknown error',
++                 'Bulk snapshot превысил предел узлов.')
++
++        rows: dict[ObjectRef, SnapshotItem] = {}
++        for raw in raw_items:
++            _check_deadline(now, deadline)
++            item = _parse_item(raw, sender)
++            _require(item.ref not in rows, 'unknown error',
++                     'Bulk snapshot содержит дублирующийся object reference.')
++            rows[item.ref] = item
++
++        _require(application in rows, 'stale element reference',
++                 'Bulk snapshot не содержит закреплённый application.')
++        if root is not None:
++            _require(root in rows, 'stale element reference',
++                     'Bulk snapshot не содержит закреплённый root.')
++            _require(rows[root].automation_id == root_automation_id, 'stale element reference',
++                     'AutomationId root не совпал с private target.')
++        _validate_tree(rows, application, root, now, deadline)
++        return cls(rows, application, root, now, deadline)
++
++    def unique_item_with_automation_id(self, automation_id: str) -> SnapshotItem:
++        """Select the configured root locally from one validated bootstrap reply."""
++        self._check_time()
++        _require(type(automation_id) is str and 0 < len(automation_id) <= 512,
++                 'invalid argument', 'Нужен точный AutomationId root.')
++        matches = [item for item in self.items.values() if item.automation_id == automation_id]
++        _require(len(matches) == 1, 'no such window',
++                 'Нет одного точного root окна в bulk snapshot.')
++        self._check_time()
++        return matches[0]
++
++    def item_for(self, reference: ObjectRef) -> SnapshotItem:
++        self._check_time()
++        try:
++            return self.items[reference]
++        except KeyError as error:
++            raise BulkSnapshotError('stale element reference',
++                                    'Элемент отсутствует в свежем bulk snapshot.') from error
++
++    def descendants(self, start: ObjectRef, *, include_start: bool = True) -> Iterable[SnapshotItem]:
++        """Yield one snapshot subtree in deterministic pre-order, with no RPC."""
++        self.item_for(start)
++        pending = [start] if include_start else list(reversed(self.item_for(start).children))
++        while pending:
++            self._check_time()
++            reference = pending.pop()
++            item = self.item_for(reference)
++            yield item
++            pending.extend(reversed(item.children))
++
++    def relative_indexes(self, start: ObjectRef, target: ObjectRef) -> tuple[int, ...]:
++        """Return the narrow live revalidation path from start to target."""
++        self.item_for(start)
++        current = self.item_for(target)
++        indexes: list[int] = []
++        while current.ref != start:
++            self._check_time()
++            _require(current.parent != NULL_REF, 'stale element reference',
++                     'Элемент bulk snapshot вышел за исходное поддерево.')
++            indexes.append(current.index)
++            current = self.item_for(current.parent)
++        indexes.reverse()
++        return tuple(indexes)
++
++
++def _check_deadline(now: Callable[[], float], deadline: float) -> None:
++    _require(now() < deadline, 'unknown error', 'Превышен трёхсекундный бюджет bulk snapshot.')
++
++
++def _as_struct(value: object, fields: int, message: str) -> tuple[object, ...]:
++    _require(type(value) in (tuple, list) and len(value) == fields, 'unknown error', message)
++    return tuple(value)
++
++
++def _validate_ref(reference: ObjectRef, sender: str, *, allow_null: bool) -> None:
++    if allow_null and reference == NULL_REF:
++        return
++    _require(reference.sender == sender and _UNIQUE_NAME.fullmatch(reference.sender) is not None
++             and _OBJECT_PATH.fullmatch(reference.path) is not None,
++             'stale element reference', 'Bulk snapshot содержит чужой или неверный object reference.')
++
++
++def _parse_ref(raw: object, sender: str, *, allow_null: bool) -> ObjectRef:
++    peer, path = _as_struct(raw, 2, 'Неверная ссылка bulk snapshot.')
++    _require(type(peer) is str and type(path) is str, 'unknown error',
++             'Неверная строковая ссылка bulk snapshot.')
++    reference = ObjectRef(peer, path)
++    _validate_ref(reference, sender, allow_null=allow_null)
++    return reference
++
++
++def _normalise_state_words(raw: object) -> tuple[int, ...]:
++    """Validate the AT-SPI `au` bitset and pad its omitted zero words.
++
++    Cache replies may omit trailing zero words.  They must not claim a state
++    above STATE_LAST_DEFINED, because the matching pyatspi runtime cannot name
++    such a bit without changing the XML selector semantics.
++    """
++    _require(type(raw) in (list, tuple) and len(raw) <= STATE_WORD_COUNT,
++             'unknown error', 'Неверный AT-SPI state bitset bulk snapshot.')
++    words = []
++    for index, word in enumerate(raw):
++        _require(type(word) is int and 0 <= word <= 0xffffffff,
++                 'unknown error', 'Неверное слово AT-SPI state bitset.')
++        first_state = index * STATE_WORD_BITS
++        valid_bits = min(STATE_WORD_BITS, AT_SPI_STATE_LAST_DEFINED - first_state)
++        valid_mask = (1 << valid_bits) - 1
++        _require(word & ~valid_mask == 0, 'unknown error',
++                 'AT-SPI state bitset содержит недопустимый старший бит.')
++        words.append(word)
++    words.extend(0 for _ in range(STATE_WORD_COUNT - len(words)))
++    return tuple(words)
++
++
++def state_ids_from_words(words: object) -> tuple[int, ...]:
++    """Decode an already bounded AT-SPI state bitset in ascending state order."""
++    decoded = []
++    for word_index, word in enumerate(_normalise_state_words(words)):
++        state_base = word_index * STATE_WORD_BITS
++        while word:
++            lowest_bit = word & -word
++            decoded.append(state_base + lowest_bit.bit_length() - 1)
++            word ^= lowest_bit
++    return tuple(decoded)
++
++
++def _parse_item(raw: object, sender: str) -> SnapshotItem:
++    fields = _as_struct(raw, 11, 'Неверная структура bulk snapshot.')
++    reference = _parse_ref(fields[0], sender, allow_null=False)
++    application = _parse_ref(fields[1], sender, allow_null=True)
++    parent = _parse_ref(fields[2], sender, allow_null=True)
++    index, child_count, interfaces, name, role, description, state_words, automation_id = fields[3:]
++    _require(type(index) is int and type(child_count) is int and -1 <= index
++             and 0 <= child_count <= MAX_NODES,
++             'unknown error', 'Неверные index или childCount bulk snapshot.')
++    _require(type(interfaces) in (list, tuple) and all(type(value) is str for value in interfaces),
++             'unknown error', 'Неверные interfaces bulk snapshot.')
++    _require(type(name) is str and type(role) is int and type(description) is str
++             and type(automation_id) is str and len(automation_id) <= 512,
++             'unknown error', 'Неверные свойства bulk snapshot.')
++    state_words = _normalise_state_words(state_words)
++    return SnapshotItem(reference, application, parent, index, child_count, tuple(interfaces),
++                        name, role, description, state_words, automation_id)
++
++
++def _validate_tree(rows: dict[ObjectRef, SnapshotItem], application: ObjectRef, root: ObjectRef | None,
++                   now: Callable[[], float], deadline: float) -> None:
++    app = rows[application]
++    # Existing AT-SPI providers differ on Application for the application
++    # object itself: GTK often uses null, while Avalonia's reference server
++    # uses a self-reference.  Both describe the same root; all other rows
++    # must unambiguously name this application.
++    _require(app.application in (NULL_REF, application) and app.parent == NULL_REF
++             and app.index == -1,
++             'stale element reference', 'Application bulk snapshot не является корнем.')
++
++    child_slots: dict[ObjectRef, dict[int, ObjectRef]] = {reference: {} for reference in rows}
++    for item in rows.values():
++        _check_deadline(now, deadline)
++        if item.ref == application:
++            continue
++        _require(item.application == application and item.parent in rows,
++                 'stale element reference', 'Bulk snapshot содержит чужого или бесхозного потомка.')
++        parent = rows[item.parent]
++        _require(0 <= item.index < parent.child_count and item.index not in child_slots[item.parent],
++                 'unknown error', 'Bulk snapshot содержит неверный index потомка.')
++        child_slots[item.parent][item.index] = item.ref
++
++    for reference, item in tuple(rows.items()):
++        _check_deadline(now, deadline)
++        slots = child_slots[reference]
++        _require(len(slots) == item.child_count and set(slots) == set(range(item.child_count)),
++                 'unknown error', 'Bulk snapshot содержит неполную children последовательность.')
++        rows[reference] = SnapshotItem(item.ref, item.application, item.parent, item.index,
++                                       item.child_count, item.interfaces, item.name, item.role,
++                                       item.description, item.state_words, item.automation_id,
++                                       tuple(slots[index] for index in range(item.child_count)))
++
++    visited: set[ObjectRef] = set()
++    pending: list[tuple[ObjectRef, int]] = [(application, 0)]
++    while pending:
++        _check_deadline(now, deadline)
++        reference, depth = pending.pop()
++        _require(depth <= MAX_DEPTH and reference not in visited,
++                 'unknown error', 'Цикл или превышение предела bulk snapshot.')
++        visited.add(reference)
++        pending.extend((child, depth + 1) for child in reversed(rows[reference].children))
++    _require(len(visited) <= MAX_NODES and visited == set(rows)
++             and (root is None or root in visited),
++             'unknown error', 'Bulk snapshot не является замкнутым деревом target application.')
++
++
++class SnapshotFetcher:
++    """One direct, NO_AUTO_START D-Bus request with end-to-end 3 s budget."""
++
++    def __init__(self, connection: object, gio: object, *, sender: str, application_path: str,
++                 root_path: str | None = None, root_automation_id: str | None = None,
++                 now: Callable[[], float] = time.monotonic):
++        self._connection, self._gio, self._now = connection, gio, now
++        self._sender = sender
++        self._application_path = application_path
++        _require((root_path is None) == (root_automation_id is None), 'unknown error',
++                 'Неполная привязка root bulk snapshot.')
++        self._root_path, self._root_automation_id = root_path, root_automation_id
++
++    def fetch(self) -> Snapshot:
++        started = self._now()
++        deadline = started + SNAPSHOT_SECONDS
++        message = self._gio.DBusMessage.new_method_call(self._sender, CACHE_PATH,
++                                                        VENDOR_INTERFACE, VENDOR_METHOD)
++        message.set_flags(self._gio.DBusMessageFlags.NO_AUTO_START)
++        remaining_ms = max(1, int((deadline - self._now()) * 1000))
++        try:
++            reply, _serial = self._connection.send_message_with_reply_sync(
++                message, self._gio.DBusSendMessageFlags.NONE, remaining_ms, None)
++        except Exception as error:
++            raise BulkSnapshotError('unknown error', 'Не получен bulk snapshot закреплённого peer.',
++                                    {'reason': 'transport-error'}) from error
++        _check_deadline(self._now, deadline)
++        _require(reply is not None, 'unknown error', 'Пустой D-Bus reply bulk snapshot.')
++        reply_type = reply.get_message_type()
++        if reply_type != self._gio.DBusMessageType.METHOD_RETURN:
++            error_type = getattr(self._gio.DBusMessageType, 'ERROR', None)
++            if reply_type == error_type and reply.get_sender() == self._sender:
++                error_name = getattr(reply, 'get_error_name', lambda: None)()
++                safe_name = error_name if type(error_name) is str and _DBUS_ERROR_NAME.fullmatch(error_name) else None
++                raise BulkSnapshotError('unknown error', 'Закреплённый peer отверг bulk snapshot.',
++                                        {'reason': 'method-error', 'dbusErrorName': safe_name or ''})
++            raise BulkSnapshotError('stale element reference',
++                                    'Bulk snapshot reply не принадлежит закреплённому peer.',
++                                    {'reason': 'foreign-or-invalid-reply'})
++        _require(reply.get_sender() == self._sender, 'stale element reference',
++                 'Bulk snapshot reply не принадлежит закреплённому peer.')
++        body = reply.get_body()
++        _require(body is not None and body.get_type_string() == VENDOR_REPLY_SIGNATURE,
++                 'unknown error', 'Неверная D-Bus сигнатура bulk snapshot.')
++        unpacked = body.unpack()
++        body_fields = _as_struct(unpacked, 1, 'Неверное тело bulk snapshot.')
++        return Snapshot.parse(body_fields[0], sender=self._sender,
++                              application_path=self._application_path,
++                              root_path=self._root_path,
++                              root_automation_id=self._root_automation_id,
++                              now=self._now, deadline=deadline)
++
++
++class RequestSnapshotCache:
++    """A snapshot may exist only for the current HTTP request/attempt."""
++
++    def __init__(self, fetcher: SnapshotFetcher):
++        self._fetcher = fetcher
++        self._snapshot: Snapshot | None = None
++
++    def begin_request(self) -> None:
++        self.invalidate()
++
++    def begin_find_attempt(self) -> Snapshot:
++        self.invalidate()
++        return self.current()
++
++    def current(self) -> Snapshot:
++        if self._snapshot is None:
++            try:
++                self._snapshot = self._fetcher.fetch()
++            except BaseException:
++                self.invalidate()
++                raise
++        return self._snapshot
++
++    def invalidate(self) -> None:
++        self._snapshot = None
+diff --git a/snapshot_xml.py b/snapshot_xml.py
+new file mode 100644
+index 0000000..b3a3300
+--- /dev/null
++++ b/snapshot_xml.py
+@@ -0,0 +1,39 @@
++# SPDX-License-Identifier: AGPL-3.0-or-later
++# SPDX-FileCopyrightText: 2026 RU-SAR contributors
++"""Pure XML projection of one validated AT-SPI vendor snapshot.
++
++The projection deliberately receives factories instead of importing pyatspi or
++lxml.  That keeps the wire-state decoding testable without starting AT-SPI,
++and guarantees that source/XML discovery cannot accidentally issue node RPCs.
++"""
++
++from bulk_snapshot import state_ids_from_words
++
++
++def build_snapshot_xml(snapshot, start_reference, *, element_factory, role_name, state_name):
++    """Build the historical source XML and map its local paths to snapshot rows."""
++    path_items = {}
++
++    def build(item, index_path):
++        name = role_name(item.role) or 'accessible'
++        try:
++            element = element_factory(name.replace(' ', '_'))
++        except ValueError:
++            element = element_factory('accessible')
++        element.set('name', item.name)
++        element.set('role', str(item.role))
++        element.set('description', item.description)
++        # pyatspi's old XML emitted an empty attribute for an empty AccessibleId;
++        # the vendor protocol normalises every AutomationId to a string.
++        element.set('accessibility-id', item.automation_id)
++        path = ' '.join(str(index) for index in index_path)
++        element.set('path', path)
++        element.set('states', ', '.join(
++            state_name(state) for state in state_ids_from_words(item.state_words)))
++        path_items[path] = item
++        for child_reference in item.children:
++            child = snapshot.item_for(child_reference)
++            element.append(build(child, index_path + (child.index,)))
++        return element
++
++    return build(snapshot.item_for(start_reference), ()), path_items
+diff --git a/source_offer.py b/source_offer.py
+index 373389a..cbbeab3 100644
+--- a/source_offer.py
++++ b/source_offer.py
+@@ -12,7 +12,8 @@ from rusar_scope import require, unique_json
+ SCHEMA = 'ru-sar.kde-atspi-source/1'
+ COMMIT = '4199d3ea3ccdcaa175b5a06ed3ad8f1af498f38a'
+ INSTALLED = ('selenium-webdriver-at-spi.py', 'app_roles.py', 'rusar_scope.py',
+-             'source_offer.py', 'run_private.py', 'driver_diagnostics.py', 'upstream-adaptation.patch')
++             'bulk_snapshot.py', 'snapshot_xml.py', 'source_offer.py', 'run_private.py',
++             'driver_diagnostics.py', 'upstream-adaptation.patch', 'bulk-snapshot.patch')
+ REQUIRED = set(INSTALLED) | {'AGPL-3.0-or-later.txt', 'MODIFICATIONS.md', 'RUN.md',
+                              'DEPENDENCY-SOURCES.json', 'requirements-semantic.txt'}
+ 
+diff --git a/Prepare.py b/Prepare.py
+index 893c218..f6904f6 100644
+--- a/Prepare.py
++++ b/Prepare.py
+@@ -252,6 +252,309 @@ replace_once('def errorFromException(error, exception):\n    return', 'def error
+ replace_once('        print("GET called when not expected", request)', "        driver_diagnostics.report_condition('unexpected-session-get')")
+ replace_once('    logger.info(script)\n    logger.info(args)', "    driver_diagnostics.report_condition('legacy-script-command')")
+ 
++# The bounded Avalonia snapshot is part of this same adapted server.  Keep the
++# transformations explicit so Prepare.py continues to reproduce the installed
++# HTTP module from the pinned bundled upstream source rather than relying on a
++# copied generated server.
++replace_once('import driver_diagnostics\n\nfrom rusar_scope import PrivateScope, ScopeError, TreeBudget, fresh, require',
++             'import driver_diagnostics\nfrom bulk_snapshot import state_ids_from_words\nfrom snapshot_xml import build_snapshot_xml\n\nfrom rusar_scope import PrivateScope, ScopeError, fresh, require')
++replace_definition('_createNode2', '''def _role_name(role):
++    name = ROLE_NAMES.get(role, 'accessible')
++    # pyatspi 2.53 renamed the printed role used by the legacy class-name
++    # locator.  Keep source XML and class-name discovery in the same dialect.
++    return 'button' if requires_button_compat and name == 'push button' else name
++
++
++def _snapshot_xml(snapshot, start_reference):
++    return build_snapshot_xml(snapshot, start_reference,
++                              element_factory=etree.Element,
++                              role_name=_role_name,
++                              state_name=pyatspi.stateToString)
++
++
++def _source_xml(accessible):
++    snapshot = private_scope.snapshot_for_source()
++    start_reference = private_scope.snapshot_start(snapshot, accessible)
++    element, _path_items = _snapshot_xml(snapshot, start_reference)
++    return element
++''')
++source_calls = 'doc = _createNode2(session.browsing_context, None)'
++if source.count(source_calls) != 2:
++    raise RuntimeError('Не совпали source routes для vendor snapshot.')
++source = source.replace(source_calls, 'doc = _source_xml(session.browsing_context)')
++replace_definition('locator', '''def locator(session, strategy, selector, start, findAll=False):
++    require(strategy in ('xpath', 'accessibility id', 'class name', 'name', 'description'),
++            'invalid selector', 'Неподдерживаемый locator strategy.')
++    require(isinstance(selector, str) and 0 < len(selector) <= 4096,
++            'invalid argument', 'Нужен непустой ограниченный selector.')
++    end_time = time.monotonic() + session.timeouts['implicit'] / 1000
++    selector_for_match = selector.replace('[push button |', '[button |') if (
++        requires_button_compat and '[push button |' in selector) else selector
++    while True:
++        try:
++            private_scope.assert_live()
++            private_scope.assert_member(start)
++            # Each attempt fetches a new, validated snapshot.  No record can
++            # survive an implicit-wait retry or be reused by another request.
++            snapshot = private_scope.snapshot_for_find_attempt()
++            start_reference = private_scope.snapshot_start(snapshot, start)
++            if strategy == 'xpath':
++                doc, path_items = _snapshot_xml(snapshot, start_reference)
++                try:
++                    selected = doc.xpath(selector)
++                except etree.XPathError as error:
++                    raise ScopeError('invalid selector', 'Неверный XPath.') from error
++                require(isinstance(selected, list), 'invalid selector',
++                        'XPath должен выбирать элементы.')
++                result_items = []
++                for item_xml in selected:
++                    path = item_xml.get('path') if hasattr(item_xml, 'get') else None
++                    require(path is not None and path in path_items, 'invalid selector',
++                            'XPath должен выбирать элементы дерева.')
++                    result_items.append(path_items[path])
++            else:
++                result_items = []
++                for item in snapshot.descendants(start_reference,
++                                                 include_start=start == session.browsing_context):
++                    states = state_ids_from_words(item.state_words)
++                    visible_or_sensitive = (int(pyatspi.STATE_VISIBLE) in states
++                                            or int(pyatspi.STATE_SENSITIVE) in states)
++                    if strategy == 'accessibility id':
++                        matches = item.automation_id == selector_for_match
++                    elif strategy == 'class name':
++                        matches = ('[%s | %s]' % (_role_name(item.role), item.name)
++                                   == selector_for_match and visible_or_sensitive)
++                    elif strategy == 'name':
++                        matches = item.name == selector_for_match and visible_or_sensitive
++                    else:
++                        matches = item.description == selector_for_match and visible_or_sensitive
++                    if matches:
++                        result_items.append(item)
++                        if not findAll and strategy != 'accessibility id':
++                            break
++                if strategy == 'accessibility id':
++                    require(len(result_items) <= 1, 'invalid selector',
++                            'AutomationId неоднозначен внутри окна.')
++
++            results = [private_scope.resolve_snapshot_item(snapshot, item)
++                       for item in result_items]
++        except ScopeError as error:
++            private_scope.invalidate_snapshot()
++            # A selected live object can disappear after the reply.  It is a
++            # normal implicit-wait retry, but only a fresh snapshot may retry it.
++            if error.code == 'stale element reference' and time.monotonic() < end_time:
++                time.sleep(min(EVENTLOOP_TIME, max(0, end_time - time.monotonic())))
++                continue
++            raise
++        except Exception:
++            private_scope.invalidate_snapshot()
++            raise
++        if results or time.monotonic() >= end_time:
++            return results if findAll else results[:1]
++        private_scope.invalidate_snapshot()
++        time.sleep(min(EVENTLOOP_TIME, max(0, end_time - time.monotonic())))
++''')
++replace_definition('session_element_click', '''def session_element_click(session_id, element_id):
++    try:
++        element = sessions[session_id].elements[element_id]
++        private_scope.require_interactable(element)
++        action = element.queryAction()
++        available = [action.getName(index) for index in range(action.nActions)]
++        # Avalonia публикует точный семантический click, без pointer/focus fallback.
++        names = ('click',) if element.toolkitName == 'Avalonia' else ('Press', 'Toggle', 'ShowMenu')
++        candidates = [index for index, name in enumerate(available) if name in names]
++        require(len(candidates) == 1, 'unsupported operation', 'Нет одного поддерживаемого click action.')
++        require(action.doAction(candidates[0]) is True, 'invalid element state', 'AT-SPI action отклонён.')
++    except NotImplementedError as error:
++        raise ScopeError('unsupported operation', 'Нет настоящего Action interface.') from error
++    finally:
++        # A UI mutation, including a rejected one, must never leave a discovery
++        # snapshot available to later code in the same request.
++        private_scope.invalidate_snapshot()
++    return json.dumps({'value': None}), 200, {'content-type': 'application/json'}
++''')
++replace_definition('session_element_value', '''def session_element_value(session_id, element_id):
++    try:
++        element = sessions[session_id].elements[element_id]
++        private_scope.require_interactable(element)
++        text = json.loads(request.data).get('text')
++        require(isinstance(text, str) and len(text) <= 32768, 'invalid argument', 'Неверный текст ввода.')
++        maybe_special_key_error(text)
++        offset = element.queryText().caretOffset
++        editable = element.queryEditableText()
++        require(editable.insertText(offset, text, len(text)) is True,
++                'invalid element state', 'EditableText отклонил ввод.')
++    except (SeleniumSpecialKeyError, NotImplementedError) as error:
++        raise ScopeError('unsupported operation', 'Нужен EditableText; глобальный ввод запрещён.') from error
++    finally:
++        private_scope.invalidate_snapshot()
++    return json.dumps({'value': None}), 200, {'content-type': 'application/json'}
++''')
++replace_definition('session_element_clear', '''def session_element_clear(session_id, element_id):
++    try:
++        element = sessions[session_id].elements[element_id]
++        private_scope.require_interactable(element)
++        require(element.queryEditableText().setTextContents('') is True,
++                'invalid element state', 'EditableText отклонил очистку.')
++    except NotImplementedError as error:
++        raise ScopeError('unsupported operation', 'Нужен EditableText; keyboard fallback запрещён.') from error
++    finally:
++        private_scope.invalidate_snapshot()
++    return json.dumps({'value': None}), 200, {'content-type': 'application/json'}
++''')
++
++# Keep the final deadline/teardown hardening in the reproducible transformation
++# too.  It deliberately bounds snapshot acquisition and local selection, not a
++# potentially blocking native identity getter or the W3C implicit-wait policy.
++replace_once('from bulk_snapshot import state_ids_from_words\nfrom snapshot_xml import build_snapshot_xml\n\nfrom rusar_scope import PrivateScope, ScopeError, fresh, require',
++             'from bulk_snapshot import BulkSnapshotError, state_ids_from_words\nfrom snapshot_xml import build_snapshot_xml\n\nfrom rusar_scope import PrivateScope, ScopeError, fresh, require, validated_implicit_timeout')
++replace_once('''@app.before_request
++def guard_private_request():
++    require(private_scope is not None, 'session not created', 'Нужен private server bootstrap.')
++    return private_scope.guard(request, sessions)
++
++
++@app.errorhandler(ScopeError)''', '''@app.before_request
++def guard_private_request():
++    require(private_scope is not None, 'session not created', 'Нужен private server bootstrap.')
++    return private_scope.guard(request, sessions)
++
++
++@app.teardown_request
++def discard_request_snapshot(_error):
++    # run_private serves one WSGI request at a time, but teardown still clears
++    # the request-local snapshot on success, handler error, and auth failure.
++    if private_scope is not None:
++        private_scope.invalidate_snapshot()
++
++
++@app.errorhandler(ScopeError)''')
++replace_definition('_snapshot_xml', '''def _snapshot_xml(snapshot, start_reference):
++    try:
++        result = build_snapshot_xml(snapshot, start_reference,
++                                    element_factory=etree.Element,
++                                    role_name=_role_name,
++                                    state_name=pyatspi.stateToString)
++        private_scope.check_snapshot_deadline(snapshot)
++        return result
++    except BulkSnapshotError as error:
++        raise private_scope.fail_snapshot(error) from error
++''')
++replace_definition('_source_xml', '''def _source_xml(accessible):
++    snapshot = private_scope.snapshot_for_source()
++    start_reference = private_scope.snapshot_start(snapshot, accessible)
++    element, _path_items = _snapshot_xml(snapshot, start_reference)
++    private_scope.check_snapshot_deadline(snapshot)
++    return element, snapshot
++''')
++replace_definition('session_implicit_wait', '''def session_implicit_wait(session_id):
++    session = sessions[session_id]
++    if not session:
++        return json.dumps({'value': {'error': 'no such window'}}), 404, {'content-type': 'application/json'}
++
++    blob = json.loads(request.data)
++    session.timeouts['implicit'] = validated_implicit_timeout(blob)
++    return json.dumps({'value': None})
++''')
++replace_definition('session_source', '''def session_source(session_id):
++    session = sessions[session_id]
++    if not session:
++        return json.dumps({'value': {'error': 'no such window'}}), 404, {'content-type': 'application/json'}
++
++    doc, snapshot = _source_xml(session.browsing_context)
++    value = etree.tostring(doc, pretty_print=False).decode("utf-8")
++    private_scope.check_snapshot_deadline(snapshot)
++    return json.dumps({'value': value}), 200, {'content-type': 'application/json'}
++''')
++replace_definition('session_source_raw', '''def session_source_raw(session_id):
++    session = sessions[session_id]
++    if not session:
++        return json.dumps({'value': {'error': 'no such window'}}), 404, {'content-type': 'application/json'}
++
++    doc, snapshot = _source_xml(session.browsing_context)
++    value = etree.tostring(doc, pretty_print=True).decode("utf-8")
++    private_scope.check_snapshot_deadline(snapshot)
++    return value, 200, {'content-type': 'application/xml'}
++''')
++replace_definition('locator', '''def locator(session, strategy, selector, start, findAll=False):
++    require(strategy in ('xpath', 'accessibility id', 'class name', 'name', 'description'),
++            'invalid selector', 'Неподдерживаемый locator strategy.')
++    require(isinstance(selector, str) and 0 < len(selector) <= 4096,
++            'invalid argument', 'Нужен непустой ограниченный selector.')
++    end_time = time.monotonic() + session.timeouts['implicit'] / 1000
++    selector_for_match = selector.replace('[push button |', '[button |') if (
++        requires_button_compat and '[push button |' in selector) else selector
++    while True:
++        try:
++            private_scope.assert_live()
++            private_scope.assert_member(start)
++            # Each attempt fetches a new, validated snapshot.  No record can
++            # survive an implicit-wait retry or be reused by another request.
++            snapshot = private_scope.snapshot_for_find_attempt()
++            start_reference = private_scope.snapshot_start(snapshot, start)
++            if strategy == 'xpath':
++                private_scope.check_snapshot_deadline(snapshot)
++                doc, path_items = _snapshot_xml(snapshot, start_reference)
++                private_scope.check_snapshot_deadline(snapshot)
++                try:
++                    selected = doc.xpath(selector)
++                except etree.XPathError as error:
++                    raise ScopeError('invalid selector', 'Неверный XPath.') from error
++                private_scope.check_snapshot_deadline(snapshot)
++                require(isinstance(selected, list), 'invalid selector',
++                        'XPath должен выбирать элементы.')
++                result_items = []
++                for item_xml in selected:
++                    path = item_xml.get('path') if hasattr(item_xml, 'get') else None
++                    require(path is not None and path in path_items, 'invalid selector',
++                            'XPath должен выбирать элементы дерева.')
++                    result_items.append(path_items[path])
++            else:
++                private_scope.check_snapshot_deadline(snapshot)
++                result_items = []
++                for item in snapshot.descendants(start_reference,
++                                                 include_start=start == session.browsing_context):
++                    states = state_ids_from_words(item.state_words)
++                    visible_or_sensitive = (int(pyatspi.STATE_VISIBLE) in states
++                                            or int(pyatspi.STATE_SENSITIVE) in states)
++                    if strategy == 'accessibility id':
++                        matches = item.automation_id == selector_for_match
++                    elif strategy == 'class name':
++                        matches = ('[%s | %s]' % (_role_name(item.role), item.name)
++                                   == selector_for_match and visible_or_sensitive)
++                    elif strategy == 'name':
++                        matches = item.name == selector_for_match and visible_or_sensitive
++                    else:
++                        matches = item.description == selector_for_match and visible_or_sensitive
++                    if matches:
++                        result_items.append(item)
++                        if not findAll and strategy != 'accessibility id':
++                            break
++                if strategy == 'accessibility id':
++                    require(len(result_items) <= 1, 'invalid selector',
++                            'AutomationId неоднозначен внутри окна.')
++
++            private_scope.check_snapshot_deadline(snapshot)
++            results = [private_scope.resolve_snapshot_item(snapshot, item)
++                       for item in result_items]
++            private_scope.check_snapshot_deadline(snapshot)
++        except ScopeError as error:
++            private_scope.invalidate_snapshot()
++            # A selected live object can disappear after the reply.  It is a
++            # normal implicit-wait retry, but only a fresh snapshot may retry it.
++            if error.code == 'stale element reference' and time.monotonic() < end_time:
++                time.sleep(min(EVENTLOOP_TIME, max(0, end_time - time.monotonic())))
++                continue
++            raise
++        except Exception:
++            private_scope.invalidate_snapshot()
++            raise
++        if results or time.monotonic() >= end_time:
++            return results if findAll else results[:1]
++        private_scope.invalidate_snapshot()
++        time.sleep(min(EVENTLOOP_TIME, max(0, end_time - time.monotonic())))
++''')
++
+ source = source.replace('# SPDX-FileCopyrightText: 2021-2023 Harald Sitter <sitter@kde.org>',
+                         '# SPDX-FileCopyrightText: 2021-2023 Harald Sitter <sitter@kde.org>\n# SPDX-FileCopyrightText: 2026 RU-SAR contributors\n# Изменено 08.11.2026: private attach scope, Avalonia semantics и readonly atomic Name.')
+ ast.parse(source)
+@@ -266,6 +569,9 @@ manifest = {'upstreamCommit': '4199d3ea3ccdcaa175b5a06ed3ad8f1af498f38a',
+             'patchSha256': hashlib.sha256((own / 'upstream-adaptation.patch').read_bytes()).hexdigest(),
+             'license': 'AGPL-3.0-or-later', 'reproducedFromBundledUpstream': True,
+             'modifiedScopeSha256': hashlib.sha256((own / 'rusar_scope.py').read_bytes()).hexdigest(),
++            'bulkSnapshotSha256': hashlib.sha256((own / 'bulk_snapshot.py').read_bytes()).hexdigest(),
++            'snapshotXmlSha256': hashlib.sha256((own / 'snapshot_xml.py').read_bytes()).hexdigest(),
++            'bulkPatchSha256': hashlib.sha256((own / 'bulk-snapshot.patch').read_bytes()).hexdigest(),
+             'diagnosticsSha256': hashlib.sha256((own / 'driver_diagnostics.py').read_bytes()).hexdigest(),
+             'startupSha256': hashlib.sha256((own / 'run_private.py').read_bytes()).hexdigest(),
+             'canonicalChanged': True}

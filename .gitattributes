@@ -1,0 +1,5 @@
+# Source-offer verification compares the installed component byte for byte.
+rusar-snapshot/*.py -text
+rusar-snapshot/*.patch -text
+rusar-snapshot/*.txt -text
+rusar-snapshot/*.json -text

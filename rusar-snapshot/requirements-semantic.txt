@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 RU-SAR contributors
+# Исходные upstream constraints, не новый lock и не разрешение установки.
+Flask==3.0.0
+lxml>=5.0.0
+PyGObject>=3.42.0
+# pyatspi/AT-SPI2/Gio/GLib предоставляет отдельно проверенное окружение ОС.
+# Werkzeug и прочие Flask transitives фиксирует actual dependency binding root.
+# Appium_Python_Client и selenium нужны клиентам/тестам upstream, не server import.
+# numpy/GTK/GDK/cv2 остались lazy в закрытых original handlers и не нужны startup.
